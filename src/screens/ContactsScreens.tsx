@@ -2,7 +2,7 @@ import { BookUser, Plus, Trash2 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { ScrollView, Text, TextInput, View } from 'react-native';
 import { useNav } from '../nav';
-import { shortAddress } from '../qoreWallet';
+import { isValidWalletAddress, shortAddress } from '../qoreWallet';
 import { useTheme } from '../ThemeContext';
 import { fonts, spacing } from '../theme';
 import {
@@ -66,6 +66,7 @@ export function SaveContactSheet({ visible, onClose, address, initialName = '', 
     setError('');
     await dismissKeyboardAndWait();
     try {
+      if (!isValidWalletAddress(address)) throw new Error('Unsupported address format.');
       await saveContact({ name, address });
       setSaved(true);
       onSaved?.();
@@ -124,7 +125,7 @@ export function ContactPickerSheet({ visible, onClose, onSelect }: any) {
   const [contacts, setContacts] = useState<any[]>([]);
 
   useEffect(() => {
-    if (visible) getContacts().then(setContacts).catch(() => {});
+    if (visible) getContacts().then((list) => setContacts(list.filter((contact: any) => isValidWalletAddress(contact.address)))).catch(() => {});
   }, [visible]);
 
   return (
@@ -169,7 +170,7 @@ export function ContactsScreen() {
   const [error, setError] = useState('');
   const [deleteFor, setDeleteFor] = useState<any>(null);
 
-  const reload = () => getContacts().then(setContacts).catch(() => {});
+  const reload = () => getContacts().then((list) => setContacts(list.filter((contact: any) => isValidWalletAddress(contact.address)))).catch(() => {});
 
   useEffect(() => {
     reload();
@@ -179,6 +180,7 @@ export function ContactsScreen() {
     setError('');
     await dismissKeyboardAndWait();
     try {
+      if (!isValidWalletAddress(newAddress)) throw new Error('Unsupported address format.');
       await saveContact({ name: newName, address: newAddress });
       setAddOpen(false);
       setNewName('');
@@ -247,10 +249,10 @@ export function ContactsScreen() {
         <View style={{ height: 10 }} />
         <Card>
           <SheetTextInput
-            style={{ color: colors.text, fontFamily: fonts.monoRegular, fontSize: 13, padding: 0 }}
+            style={{ color: colors.text, fontFamily: fonts.monoRegular, fontSize: 12, padding: 0 }}
             value={newAddress}
             onChangeText={setNewAddress}
-            placeholder="qor1… or 0x… address"
+            placeholder="qor1… address"
             placeholderTextColor={colors.faint}
             autoCapitalize="none"
             autoCorrect={false}

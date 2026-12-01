@@ -21,7 +21,7 @@ import {
   SheetTextInput,
 } from '../ui';
 import { AuthGateModal, WalletSetupPanel } from './AuthScreens';
-import { getActiveWalletId, getWallets, MAX_WALLETS } from '../walletStorage';
+import { getActiveWalletId, getWalletSeedGroups, getWallets, MAX_ACCOUNTS } from '../walletStorage';
 
 function WalletAvatar({ label }: { label: string }) {
   const { colors } = useTheme();
@@ -51,8 +51,9 @@ function WalletAvatar({ label }: { label: string }) {
 }
 
 /**
- * Wallet manager: list, switch, rename, delete, and add (up to MAX_WALLETS).
- * All wallets share the app passcode; each is otherwise fully separate.
+ * Account manager: list, switch, rename, delete, and add (up to MAX_ACCOUNTS).
+ * Accounts may come from separate recovery phrases or indexed accounts under
+ * one phrase; all share the app passcode.
  */
 export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome }: any) {
   const { colors } = useTheme();
@@ -90,7 +91,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
       // Land on the home screen with the new wallet active.
       onGoHome?.();
     } catch (caught: any) {
-      setError(caught?.message || 'Could not switch wallets.');
+      setError(caught?.message || 'Could not switch accounts.');
       setSwitchingId(null);
     }
   };
@@ -137,10 +138,10 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
 
   return (
     <PushedScreen
-      title="Wallets"
+      title="Accounts"
       onBack={nav.pop}
       right={
-        wallets.length < MAX_WALLETS ? (
+        wallets.length < MAX_ACCOUNTS ? (
           <IconBtn
             onPress={() =>
               nav.push(
@@ -172,7 +173,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
               leading={<WalletAvatar label={entry.label} />}
               title={entry.label}
               titleRight={active ? <Pill label="Active" tone="accent" /> : undefined}
-              sub={entry.addressPreview ? shortAddress(entry.addressPreview, 10, 6) : active ? 'This wallet is in use' : 'Tap to switch'}
+              sub={entry.addressPreview ? shortAddress(entry.addressPreview, 10, 6) : active ? 'This account is in use' : 'Tap to switch'}
               trailing={
                 switchingId === entry.id ? (
                   <LoadingDots />
@@ -207,7 +208,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
             <View style={{ gap: 10 }}>
               {menuFor.id !== activeId && (
                 <Button
-                  label="Switch to this wallet"
+                  label="Switch to this account"
                   onPress={() => {
                     const entry = menuFor;
                     setMenuFor(null);
@@ -216,7 +217,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
                 />
               )}
               <Button label="Rename" variant="secondary" onPress={() => setRenameOpen(true)} />
-              <Button label="Delete wallet" variant="danger" onPress={() => setDeleteOpen(true)} />
+              <Button label="Delete account" variant="danger" onPress={() => setDeleteOpen(true)} />
               <Button label="Cancel" variant="secondary" onPress={() => setMenuFor(null)} />
             </View>
           </>
@@ -231,7 +232,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
           setRenameError('');
         }}
       >
-        <Eyebrow style={{ marginBottom: 10 }}>Rename wallet</Eyebrow>
+        <Eyebrow style={{ marginBottom: 10 }}>Rename account</Eyebrow>
         <Card>
           <SheetTextInput
             style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 15, padding: 0 }}
@@ -240,7 +241,7 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
               setRenameValue(next);
               setRenameError('');
             }}
-            placeholder="Wallet name"
+            placeholder="Account name"
             placeholderTextColor={colors.faint}
             maxLength={24}
             onSubmitEditing={rename}
@@ -274,16 +275,16 @@ export function WalletManagerScreen({ walletOps, auth, selectedNetwork, onGoHome
                 Delete “{menuFor.label}”?
               </Text>
               <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginTop: 8, textAlign: 'center' }}>
-                Only this wallet is removed — your other wallets stay untouched. Without its
-                recovery phrase, this wallet cannot be restored.
+                Only this account is removed. Your other accounts stay untouched. Without its
+                recovery phrase, this account cannot be restored.
                 {wallets.length === 1
-                  ? '\n\nThis is your last wallet: deleting it also removes your passcode and returns you to setup.'
+                  ? '\n\nThis is your last account: deleting it also removes your passcode and returns you to setup.'
                   : ''}
               </Text>
             </View>
             <View style={{ gap: 10 }}>
               <Button
-                label="Delete wallet"
+                label="Delete account"
                 variant="danger"
                 onPress={() => {
                   setDeleteOpen(false);
@@ -348,8 +349,10 @@ export function AddWalletScreen({ walletOps, onDone }: any) {
   const restoreInputFocusedRef = useRef(false);
   const [restoreKeyboardInset, setRestoreKeyboardInset] = useState(0);
   const [added, setAdded] = useState<any>(null);
+  const [existingSources, setExistingSources] = useState<any[]>([]);
 
   useEffect(() => {
+    getWalletSeedGroups().then(setExistingSources).catch(() => setExistingSources([]));
     const shown = Keyboard.addListener('keyboardDidShow', (event) => {
       if (!restoreInputFocusedRef.current) return;
       setRestoreKeyboardInset(event.endCoordinates.height + 24);
@@ -368,7 +371,7 @@ export function AddWalletScreen({ walletOps, onDone }: any) {
 
   if (added) {
     return (
-      <PushedScreen title="Wallet added" onBack={done} footer={<Button label="Done" onPress={done} />}>
+      <PushedScreen title="Account added" onBack={done} footer={<Button label="Done" onPress={done} />}>
         <View style={{ alignItems: 'center', marginTop: 28 }}>
           <CheckCircle2 color={colors.positive} size={52} strokeWidth={1.6} />
           <Text style={{ color: colors.text, fontFamily: fonts.display, fontSize: 20, marginTop: 14 }}>
@@ -388,7 +391,7 @@ export function AddWalletScreen({ walletOps, onDone }: any) {
 
   return (
     <PushedScreen
-      title="Add wallet"
+      title="Add account"
       scroll={false}
       onBack={() => {
         if (panelRef.current?.handleBack()) return;
@@ -413,6 +416,8 @@ export function AddWalletScreen({ walletOps, onDone }: any) {
       >
         <WalletSetupPanel
           ref={panelRef}
+          existingSources={existingSources}
+          accountPickerSheet
           onRestoreInputFocus={() => {
             restoreInputFocusedRef.current = true;
           }}

@@ -592,6 +592,7 @@ export function KeyValue({
   mono,
   first,
   selectable = true,
+  valueColor,
   onPress,
 }: {
   label: string;
@@ -599,9 +600,11 @@ export function KeyValue({
   mono?: boolean;
   first?: boolean;
   selectable?: boolean;
+  valueColor?: string;
   onPress?: () => void;
 }) {
   const { colors } = useTheme();
+  const primitiveValue = value == null || typeof value === 'string' || typeof value === 'number';
   const row = (
     <View
       style={{
@@ -615,19 +618,23 @@ export function KeyValue({
       }}
     >
       <Text style={{ color: colors.subtle, flexShrink: 0, fontSize: 13 }}>{label}</Text>
-      <Text
-        selectable={selectable}
-        style={{
-          color: colors.text,
-          flexShrink: 1,
-          fontFamily: mono ? fonts.monoRegular : undefined,
-          fontSize: mono ? 12 : 13,
-          fontWeight: mono ? undefined : '600',
-          textAlign: 'right',
-        }}
-      >
-        {value ?? 'Not configured'}
-      </Text>
+      {primitiveValue ? (
+        <Text
+          selectable={selectable}
+          style={{
+            color: valueColor || colors.text,
+            flexShrink: 1,
+            fontFamily: mono ? fonts.monoRegular : undefined,
+            fontSize: mono ? 12 : 13,
+            fontWeight: mono ? undefined : '600',
+            textAlign: 'right',
+          }}
+        >
+          {value ?? 'Not configured'}
+        </Text>
+      ) : (
+        <View style={{ alignItems: 'flex-end', flexShrink: 1 }}>{value}</View>
+      )}
     </View>
   );
   if (onPress) {

@@ -47,9 +47,9 @@ export function SettingsScreen({ wallet, auth, selectedNetwork, onNetworkChanged
     return () => subscription.remove();
   }, [onBack, recoveryAuthOpen, showPhrase, wipeAuthOpen, wipeConfirmOpen]);
 
-  const copyLane = async (lane: string) => {
-    await Clipboard.setStringAsync(wallet.accounts[lane].address);
-    setCopiedLane(lane);
+  const copyNativeAddress = async () => {
+    await Clipboard.setStringAsync(wallet.accounts.native.address);
+    setCopiedLane('native');
     setTimeout(() => setCopiedLane(''), 3000);
   };
 
@@ -183,7 +183,6 @@ export function SettingsScreen({ wallet, auth, selectedNetwork, onNetworkChanged
           <Card pad={false}>
             <View style={{ paddingHorizontal: spacing.cardPad }}>
               <KeyValue first label="Chain ID" value={activeNetwork.chainId} mono />
-              <KeyValue label="EVM chain" value={`${activeNetwork.evmChainId} (${activeNetwork.evmChainHex})`} mono />
               <KeyValue label="Token" value={activeNetwork.token} />
               <KeyValue label="Decimals" value={String(activeNetwork.decimals)} />
               <KeyValue label="Address prefix" value={activeNetwork.addressPrefix} mono />
@@ -198,10 +197,7 @@ export function SettingsScreen({ wallet, auth, selectedNetwork, onNetworkChanged
             <View style={{ paddingHorizontal: spacing.cardPad }}>
               <KeyValue first label="Consensus RPC" value={activeNetwork.endpoints.rpc} mono />
               <KeyValue label="REST / LCD" value={activeNetwork.endpoints.rest} mono />
-              <KeyValue label="EVM JSON-RPC" value={activeNetwork.endpoints.evmRpc} mono />
-              <KeyValue label="SVM JSON-RPC" value={activeNetwork.endpoints.svmRpc} mono />
               <KeyValue label="WebSocket" value={activeNetwork.endpoints.websocket} mono />
-              <KeyValue label="EVM WebSocket" value={activeNetwork.endpoints.evmWs || 'Not available yet'} mono />
             </View>
           </Card>
         </CollapsibleSection>
@@ -234,24 +230,21 @@ export function SettingsScreen({ wallet, auth, selectedNetwork, onNetworkChanged
         <SectionHeader title={t('Addresses')} />
         <Card pad={false}>
           <View style={{ paddingHorizontal: spacing.cardPad }}>
-            {(['native', 'evm', 'svm'] as const).map((lane, index) => (
-              <KeyValue
-                key={lane}
-                first={index === 0}
-                label={lane === 'native' ? 'Native' : lane.toUpperCase()}
-                value={
-                  copiedLane === lane ? (
-                    <Text style={{ color: colors.positive, fontSize: 13, fontWeight: '600' }}>
-                      {t('Copied!')}
-                    </Text>
-                  ) : (
-                    shortAddress(wallet.accounts[lane].address, 10, 8)
-                  )
-                }
-                mono
-                onPress={() => copyLane(lane)}
-              />
-            ))}
+            <KeyValue
+              first
+              label="Native"
+              value={
+                copiedLane === 'native' ? (
+                  <Text style={{ color: colors.positive, fontSize: 13, fontWeight: '600' }}>
+                    {t('Copied!')}
+                  </Text>
+                ) : (
+                  shortAddress(wallet.accounts.native.address, 10, 8)
+                )
+              }
+              mono
+              onPress={copyNativeAddress}
+            />
           </View>
         </Card>
 
@@ -269,7 +262,12 @@ export function SettingsScreen({ wallet, auth, selectedNetwork, onNetworkChanged
           setShowPhrase(true);
         }}
       />
-      <RecoveryPhraseSheet visible={showPhrase} phrase={wallet.mnemonic} onClose={() => setShowPhrase(false)} />
+      <RecoveryPhraseSheet
+        visible={showPhrase}
+        phrase={wallet.mnemonic}
+        derivationType={wallet.derivationType}
+        onClose={() => setShowPhrase(false)}
+      />
 
       <Sheet visible={wipeConfirmOpen} onClose={() => setWipeConfirmOpen(false)}>
         <View style={{ alignItems: 'center', marginBottom: 16 }}>
@@ -375,7 +373,7 @@ function CollapsibleSection({ title, summary, children }: { title: string; summa
   );
 }
 
-function RecoveryPhraseSheet({ visible, phrase, onClose }: any) {
+function RecoveryPhraseSheet({ visible, phrase, derivationType, onClose }: any) {
   const { colors } = useTheme();
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -396,6 +394,11 @@ function RecoveryPhraseSheet({ visible, phrase, onClose }: any) {
       <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginBottom: 14 }}>
         {t('Store these words offline. Anyone with them can control this wallet.')}
       </Text>
+      {derivationType !== 'native118' && (
+        <Text style={{ color: colors.warning, fontSize: 12, lineHeight: 18, marginBottom: 14 }}>
+          {t('Not compatible with QoreX. Restoring there creates a different wallet.')}
+        </Text>
+      )}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 18 }}>
         {String(phrase || '')
           .split(' ')

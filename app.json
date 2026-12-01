@@ -2,7 +2,7 @@
   "expo": {
     "name": "Aegis AI Wallet",
     "slug": "aegis-ai-wallet",
-    "version": "1.0.5",
+    "version": "1.0.9",
     "orientation": "portrait",
     "icon": "./assets/aegis/icon_1024.png",
     "userInterfaceStyle": "dark",
@@ -14,7 +14,7 @@
     "android": {
       "allowBackup": false,
       "package": "com.aegis.aegis_ai",
-      "versionCode": 21,
+      "versionCode": 65,
       "permissions": [
         "INTERNET",
         "USE_BIOMETRIC",
@@ -35,18 +35,17 @@
         "expo-splash-screen",
         {
           "backgroundColor": "#000000",
-          "image": "./assets/aegis/splash_transparent.png",
-          "imageWidth": 128,
+          "image": "./assets/aegis/splash_logo.png",
+          "imageWidth": 96,
           "resizeMode": "contain",
           "dark": {
             "backgroundColor": "#000000",
-            "image": "./assets/aegis/splash_transparent.png"
+            "image": "./assets/aegis/splash_logo.png"
           },
           "android": {
-      "allowBackup": false,
             "backgroundColor": "#000000",
-            "image": "./assets/aegis/splash_transparent.png",
-            "imageWidth": 128,
+            "image": "./assets/aegis/splash_logo.png",
+            "imageWidth": 96,
             "resizeMode": "contain"
           }
         }

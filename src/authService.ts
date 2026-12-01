@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils';
 import * as Crypto from 'expo-crypto';
 import * as Haptics from 'expo-haptics';
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -16,9 +18,13 @@ function randomSalt() {
 }
 
 async function hashPin(pin, salt) {
+  // Same chained-SHA256 stretch as before, but computed in-process. The old
+  // implementation awaited 1200 sequential native-bridge digests (~2s on a
+  // cold start); this is byte-identical output in a few ms, so every stored
+  // hash keeps verifying. (digestStringAsync = lowercase hex of sha256(utf8).)
   let value = `aegis-pin-v1:${salt}:${pin}`;
   for (let i = 0; i < 1200; i += 1) {
-    value = await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, `${salt}:${value}:${i}`);
+    value = bytesToHex(sha256(utf8ToBytes(`${salt}:${value}:${i}`)));
   }
   return value;
 }

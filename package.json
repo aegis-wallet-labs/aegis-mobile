@@ -1,6 +1,6 @@
 {
   "name": "aegis-ai-wallet-rn",
-  "version": "1.0.5",
+  "version": "1.0.9",
   "main": "index.js",
   "type": "module",
   "scripts": {
@@ -16,10 +16,11 @@
     "@expo-google-fonts/ibm-plex-mono": "^0.4.1",
     "@expo-google-fonts/sora": "^0.4.2",
     "@gorhom/bottom-sheet": "^5.2.14",
+    "@noble/hashes": "^1.8.0",
     "@qorechain/connect": "^0.1.0",
     "@qorechain/evm": "^0.7.0",
     "@qorechain/react": "^0.7.0",
-    "@qorechain/sdk": "^0.7.0",
+    "@qorechain/sdk": "0.14.0",
     "@qorechain/svm": "^0.7.0",
     "@qorechain/wallet-adapter": "^0.1.7",
     "@solana/web3.js": "^1.98.4",

@@ -1,3 +1,5 @@
+import { NATIVE_ONLY_LAUNCH } from './launchPolicy';
+
 /**
  * EIP-1193 provider injected into the dapp browser WebView.
  *
@@ -13,7 +15,8 @@
 export function buildInjectedProvider(chainIdHex: string, chainIdDecimal: number, cosmosChainId = 'qorechain-vladi') {
   return `
 (function () {
-  if (window.ethereum && window.ethereum.isQoreWallet) return;
+  if (window.keplr && window.keplr.isQoreWallet) return;
+  var NATIVE_ONLY_LAUNCH = ${NATIVE_ONLY_LAUNCH};
   var nextId = 0;
   var pending = {};
   var listeners = {};
@@ -111,7 +114,7 @@ export function buildInjectedProvider(chainIdHex: string, chainIdDecimal: number
     },
   };
 
-  window.ethereum = ethereum;
+  if (!NATIVE_ONLY_LAUNCH) window.ethereum = ethereum;
 
   var providerInfo = Object.freeze({
     uuid: 'aegis-qore-wallet-0001-0001-000000000001',
@@ -127,9 +130,11 @@ export function buildInjectedProvider(chainIdHex: string, chainIdDecimal: number
       }));
     } catch (e) {}
   }
-  window.addEventListener('eip6963:requestProvider', announce);
-  announce();
-  try { window.dispatchEvent(new Event('ethereum#initialized')); } catch (e) {}
+  if (!NATIVE_ONLY_LAUNCH) {
+    window.addEventListener('eip6963:requestProvider', announce);
+    announce();
+    try { window.dispatchEvent(new Event('ethereum#initialized')); } catch (e) {}
+  }
 
   /* ── byte helpers for the Cosmos/SVM shims ─────────────────────────────── */
   function u8ToB64(bytes) {
@@ -323,9 +328,11 @@ export function buildInjectedProvider(chainIdHex: string, chainIdDecimal: number
     off: function (event, fn) { svmListeners[event] = (svmListeners[event] || []).filter(function (f) { return f !== fn; }); return solana; },
     removeListener: function (event, fn) { return solana.off(event, fn); },
   };
-  window.aegisSolana = solana;
-  if (!window.phantom) { try { window.phantom = { solana: solana }; } catch (e) {} }
-  if (!window.solana) { try { window.solana = solana; } catch (e) {} }
+  if (!NATIVE_ONLY_LAUNCH) {
+    window.aegisSolana = solana;
+    if (!window.phantom) { try { window.phantom = { solana: solana }; } catch (e) {} }
+    if (!window.solana) { try { window.solana = solana; } catch (e) {} }
+  }
 
 })();
 true;

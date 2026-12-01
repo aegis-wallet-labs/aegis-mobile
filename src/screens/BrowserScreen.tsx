@@ -19,6 +19,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { BackHandler, Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { buildInjectedProvider } from '../dappProvider';
+import { useWalletAssets } from '../hooks';
+import { formatAmountDisplay } from '../format';
 import { suppressAutoLock } from '../authLock';
 import { useI18n } from '../i18n';
 import { useNav } from '../nav';
@@ -40,6 +42,7 @@ import {
   fromBase,
   getNetworkConfig,
   shortAddress,
+  summarizeDappSignDoc,
 } from '../qoreWallet';
 import { useTheme } from '../ThemeContext';
 import { fonts, spacing } from '../theme';
@@ -52,6 +55,7 @@ import {
   KeyValue,
   ListRow,
   Notice,
+  TokenIcon,
   Pill,
   PushedScreen,
   Screen,
@@ -69,6 +73,7 @@ import {
   saveDappConnection,
   updateLocalTx,
 } from '../walletStorage';
+import { NATIVE_ONLY_ERROR, NATIVE_ONLY_LAUNCH } from '../launchPolicy';
 
 type Lane = 'evm' | 'cosmos' | 'svm';
 
@@ -118,6 +123,9 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
   const { t } = useI18n();
   const nav = useNav();
   const config = getNetworkConfig(selectedNetwork);
+  // Cached balances (shared with the Assets tab) so an approval can tell the
+  // user whether a dapp's requested spend is actually affordable.
+  const { tokens: walletTokens } = useWalletAssets(wallet, selectedNetwork);
   // Seed from the parent-persisted URL so returning to this tab resumes the
   // same dapp instead of dropping back to the launcher. currentUrl is only
   // changed on explicit navigation (go/home/deeplink) — never from
@@ -143,7 +151,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
   const networkReady = useRef(false);
   // The BrowserScreen remains mounted while another tab is active. Keep the
   // last native address so a live dapp can react when the user changes wallet.
-  const activeNativeAddress = useRef<string | null>(null);
+  const activeWalletIdentity = useRef<string | null>(null);
   // Records at most one write per distinct site (origin) as pages settle.
   const lastRecordedOrigin = useRef('');
 
@@ -240,22 +248,27 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
   const nativeAddress = wallet?.accounts?.native?.address || '';
   const svmAddress = wallet?.accounts?.svm?.address || '';
 
-  const notifyActiveNativeWallet = (emitChange: boolean) => {
+  const notifyActiveWallet = (emitChange: boolean) => {
     webviewRef.current?.injectJavaScript(
       'window.__aegisActiveNativeAddress = ' + JSON.stringify(nativeAddress) + ';' +
-      (emitChange ? 'window.dispatchEvent(new CustomEvent(\'aegis:active-wallet-changed\', { detail: ' + JSON.stringify({ nativeAddress }) + ' }));' : '') +
+      (emitChange
+        ? 'if (window.__qoreEmit) window.__qoreEmit(\'accountsChanged\', ' + JSON.stringify(evmAddress ? [evmAddress] : []) + ');' +
+          'window.dispatchEvent(new Event(\'keplr_keystorechange\'));' +
+          'window.dispatchEvent(new CustomEvent(\'aegis:active-wallet-changed\', { detail: ' + JSON.stringify({ nativeAddress, evmAddress, svmAddress }) + ' }));'
+        : '') +
       'true;',
     );
   };
 
   useEffect(() => {
-    const previous = activeNativeAddress.current;
-    activeNativeAddress.current = nativeAddress;
+    const identity = `${wallet?.id || ''}|${nativeAddress}|${evmAddress}|${svmAddress}`;
+    const previous = activeWalletIdentity.current;
+    activeWalletIdentity.current = identity;
     // Establish the initial value silently. This event is for an actual wallet
     // switch, not for a dapp's first page load.
-    if (!previous || previous === nativeAddress) return;
-    notifyActiveNativeWallet(true);
-  }, [nativeAddress]);
+    if (!previous || previous === identity) return;
+    notifyActiveWallet(true);
+  }, [wallet?.id, nativeAddress, evmAddress, svmAddress]);
   const currentOrigin = useMemo(() => {
     try {
       return new URL(currentUrl).origin;
@@ -345,6 +358,12 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
     }
     if (data?.source !== 'qore-provider') return;
     const { id, method, params = [] } = data;
+    const nativeMethod = String(method || '').startsWith('qore_cosmos')
+      || String(method || '').startsWith('cosmos_')
+      || method === 'qore_executeContract';
+    if (NATIVE_ONLY_LAUNCH && !nativeMethod) {
+      return respond(id, { code: 4200, message: NATIVE_ONLY_ERROR }, null);
+    }
     const liveConfig = getNetworkConfig(networkRef.current);
     let origin = String(data.origin || '');
     try {
@@ -469,7 +488,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
             });
           }
           if (approvedOrigin(origin)) {
-            return respond(id, null, await dappCosmosGetKey(wallet.mnemonic, selectedNetwork));
+            return respond(id, null, await dappCosmosGetKey(wallet, selectedNetwork));
           }
           return enqueue('connect', { lane: 'cosmos', respondWith: 'getKey' });
         }
@@ -478,6 +497,10 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
           const payload = method === 'cosmos_signDirect'
             ? { ...(params[1] || params[0] || {}), signerAddress: params[0] }
             : (params[0] || {});
+          const summary = summarizeDappSignDoc(payload.bodyB64);
+          if (NATIVE_ONLY_LAUNCH && /\b(?:EVM|SVM)\b/i.test(summary.action || '')) {
+            return respond(id, { code: 4200, message: NATIVE_ONLY_ERROR }, null);
+          }
           const targetNetwork = requestedCosmosNetwork(payload);
           if (targetNetwork && targetNetwork !== networkRef.current) {
             const target = getNetworkConfig(targetNetwork);
@@ -575,7 +598,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
     }
     if (lane === 'cosmos') {
       return request.payload.respondWith === 'getKey'
-        ? dappCosmosGetKey(wallet.mnemonic, networkKey)
+        ? dappCosmosGetKey(wallet, networkKey)
         : true;
     }
     return request.payload.raw ? { publicKey: svmAddress } : svmAddress;
@@ -684,28 +707,28 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
       switch (activeRequest.kind) {
         case 'sign':
           result = activeRequest.payload.rawHash
-            ? await dappSignRawHash(wallet.mnemonic, activeRequest.payload.message)
-            : await dappSignMessage(wallet.mnemonic, activeRequest.payload.message);
+            ? await dappSignRawHash(wallet, activeRequest.payload.message)
+            : await dappSignMessage(wallet, activeRequest.payload.message);
           break;
         case 'typed':
-          result = await dappSignTypedData(wallet.mnemonic, activeRequest.payload.typedData);
+          result = await dappSignTypedData(wallet, activeRequest.payload.typedData);
           break;
         case 'tx':
           result = activeRequest.payload.signOnly
-            ? await dappSignTransaction(wallet.mnemonic, activeRequest.payload.tx, selectedNetwork)
-            : await dappSendTransaction(wallet.mnemonic, activeRequest.payload.tx, selectedNetwork);
+            ? await dappSignTransaction(wallet, activeRequest.payload.tx, selectedNetwork)
+            : await dappSendTransaction(wallet, activeRequest.payload.tx, selectedNetwork);
           break;
         case 'cosmosSign':
-          result = await dappCosmosSignDirect(wallet.mnemonic, requestNetwork, activeRequest.payload);
+          result = await dappCosmosSignDirect(wallet, requestNetwork, activeRequest.payload);
           break;
         case 'cosmosArbitrary':
-          result = await dappCosmosSignArbitrary(wallet.mnemonic, requestNetwork, activeRequest.payload);
+          result = await dappCosmosSignArbitrary(wallet, requestNetwork, activeRequest.payload);
           break;
         case 'cosmosExecute':
-          result = await dappCosmosExecuteContract(wallet.mnemonic, requestNetwork, activeRequest.payload);
+          result = await dappCosmosExecuteContract(wallet, requestNetwork, activeRequest.payload);
           break;
         case 'svmSign': {
-          const signature = await dappSvmSignMessage(wallet.mnemonic, activeRequest.payload.messageB64);
+          const signature = await dappSvmSignMessage(wallet, activeRequest.payload.messageB64);
           result = activeRequest.payload.raw
             ? { signatureB64: signature, publicKey: svmAddress }
             : signature;
@@ -714,7 +737,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
         case 'svmTx':
           if (activeRequest.payload.send) {
             result = await dappSvmSignAndSend(
-              wallet.mnemonic,
+              wallet,
               activeRequest.payload.txB64,
               activeRequest.payload.versioned,
               selectedNetwork,
@@ -722,7 +745,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
             if (activeRequest.payload.raw) result = { signature: result };
           } else {
             const signed = await dappSvmSignTransaction(
-              wallet.mnemonic,
+              wallet,
               activeRequest.payload.txB64,
               activeRequest.payload.versioned,
             );
@@ -1057,7 +1080,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
         onLoadEnd={() => {
           setPageLoading(false);
           setProgress(1);
-          notifyActiveNativeWallet(false);
+          notifyActiveWallet(false);
         }}
         onNavigationStateChange={(navState) => {
           setInput(navState.url);
@@ -1085,6 +1108,7 @@ export function BrowserScreen({ url, navigationRequest, onUrl, wallet, auth, sel
             requestedLanes={requestedConnectLanes}
             busy={busy}
             error={requestError}
+            tokens={walletTokens}
             onApprove={() => {
               // Connecting and switching networks don't sign anything, so they
               // skip the auth gate. Everything else (signatures, transactions)
@@ -1253,10 +1277,28 @@ export function DappConnectionsScreen({ selectedNetwork, onChanged }: any) {
   );
 }
 
-function DappRequestPanel({ request, addresses, currentNetwork, requestedLanes, busy, error, onApprove, onReject }: any) {
+function DappRequestPanel({ request, addresses, currentNetwork, requestedLanes, busy, error, onApprove, onReject, tokens = [] }: any) {
   const { colors } = useTheme();
   const { t } = useI18n();
   const host = request.origin.replace(/^https?:\/\//, '');
+
+  // What this request actually SPENDS. A signDirect carrying CosmWasm funds
+  // (e.g. a dapp top-up) moves real money, so it must be shown and gated —
+  // this panel previously showed only chain/byte-size for such a request.
+  const signSummary = useMemo(
+    () => (request.kind === 'cosmosSign' ? summarizeDappSignDoc(request.payload?.bodyB64) : null),
+    [request.kind, request.payload?.bodyB64],
+  );
+  const spends = signSummary?.spends || [];
+  const balanceFor = (denom: string) => {
+    const match = tokens.find((token: any) => token.denom === denom);
+    return match ? String(match.balance || '0') : null;
+  };
+  const insufficient = spends.filter((spend: any) => {
+    const held = Number.parseFloat(balanceFor(spend.denom) ?? 'NaN');
+    const need = Number.parseFloat(spend.display);
+    return Number.isFinite(held) && Number.isFinite(need) && held < need;
+  });
 
   const heading =
     request.kind === 'connect'
@@ -1427,17 +1469,59 @@ function DappRequestPanel({ request, addresses, currentNetwork, requestedLanes, 
 
       {request.kind === 'cosmosSign' && (
         <>
-          <Card pad={false}>
+          {/* What leaves the wallet, shown FIRST — this used to be a byte
+              count, so a dapp could spend real funds with nothing on screen
+              to say so. */}
+          {!!spends.length && (
+            <Card>
+              <Eyebrow>{t('You pay')}</Eyebrow>
+              {spends.map((spend: any) => {
+                const held = balanceFor(spend.denom);
+                const short = insufficient.some((item: any) => item.denom === spend.denom);
+                return (
+                  <View
+                    key={spend.denom}
+                    style={{ alignItems: 'center', flexDirection: 'row', gap: 10, marginTop: 10 }}
+                  >
+                    <TokenIcon symbol={spend.symbol} size={30} />
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={{
+                          color: short ? colors.negative : colors.text,
+                          fontFamily: fonts.displaySemi,
+                          fontSize: 17,
+                        }}
+                      >
+                        {formatAmountDisplay(spend.display)} {spend.symbol}
+                      </Text>
+                      {held !== null && (
+                        <Text style={{ color: colors.subtle, fontFamily: fonts.monoRegular, fontSize: 11.5, marginTop: 2 }}>
+                          {t('Balance')}: {formatAmountDisplay(held)} {spend.symbol}
+                        </Text>
+                      )}
+                    </View>
+                  </View>
+                );
+              })}
+            </Card>
+          )}
+          <Card pad={false} style={spends.length ? { marginTop: 12 } : undefined}>
             <View style={{ paddingHorizontal: spacing.cardPad }}>
-              <KeyValue first label="Chain" value={request.payload.chainId || 'QoreChain'} mono />
-              <KeyValue label="Type" value="Native transaction (SIGN_MODE_DIRECT)" />
-              <KeyValue
-                label="Size"
-                value={`${Math.round(((request.payload.bodyB64 || '').length * 3) / 4)} bytes`}
-              />
+              <KeyValue first label={t('Action')} value={t(signSummary?.action || 'Native transaction')} />
+              {!!signSummary?.contract && (
+                <KeyValue label={t('Contract')} value={shortAddress(signSummary.contract, 10, 8)} mono />
+              )}
+              <KeyValue label="Chain" value={request.payload.chainId || 'QoreChain'} mono />
             </View>
           </Card>
-
+          {insufficient.map((item: any) => (
+            <View key={item.denom} style={{ marginTop: 12 }}>
+              <Notice
+                tone="error"
+                text={`${t('Insufficient balance')} · ${item.symbol}. ${t('Available')}: ${formatAmountDisplay(balanceFor(item.denom) ?? '0')} ${item.symbol}.`}
+              />
+            </View>
+          ))}
         </>
       )}
 
@@ -1486,7 +1570,18 @@ function DappRequestPanel({ request, addresses, currentNetwork, requestedLanes, 
       )}
 
       <View style={{ gap: 10, marginTop: 16 }}>
-        <Button label={busy ? 'Working…' : approveLabel} onPress={onApprove} disabled={busy} loading={busy} />
+        {/* Blocked when the spend exceeds the balance — the transaction would
+            fail on-chain and still cost a fee. */}
+        <Button
+          label={busy
+            ? t('Submitting…')
+            : insufficient.length
+              ? `${t('Insufficient balance')} · ${insufficient.map((item: any) => item.symbol).join(', ')}`
+              : t(approveLabel)}
+          onPress={onApprove}
+          disabled={busy || insufficient.length > 0}
+          loading={busy}
+        />
         <Button label="Reject" variant="secondary" onPress={onReject} disabled={busy} />
       </View>
     </View>

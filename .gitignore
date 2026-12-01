@@ -6,7 +6,9 @@ coverage/
 .env
 .env.*
 !.env.example
-android/
+android/key.properties
+android/.kotlin/
+.aegis-ai-rn-cxx/
 ios/
 *.jks
 *.keystore

@@ -13,7 +13,7 @@ type ChatStatus = {
 export async function fetchCredits(wallet) {
   if (!API_BASE_URL || !wallet?.mnemonic) return null;
   try {
-    const headers = await getAuthHeaders(wallet.mnemonic);
+    const headers = await getAuthHeaders(wallet);
     const response = await fetch(
       `${API_BASE_URL}/api/chat/credits/${headers['x-aegis-address']}`,
       { headers },
@@ -38,7 +38,7 @@ export async function fetchChatHistory(wallet, conversationId) {
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const headers = await Promise.race([
-      getAuthHeaders(wallet.mnemonic),
+      getAuthHeaders(wallet),
       new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('Timed out loading chat.')))),
     ]);
     const response = await fetch(
@@ -69,7 +69,7 @@ export async function fetchChatHistory(wallet, conversationId) {
 export async function saveChatStatus(wallet, conversationId: string | null, status: ChatStatus) {
   if (!API_BASE_URL || !wallet?.mnemonic || !conversationId) return;
   try {
-    const headers = await getAuthHeaders(wallet.mnemonic);
+    const headers = await getAuthHeaders(wallet);
     await fetch(`${API_BASE_URL}/api/chat/status`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
@@ -86,7 +86,7 @@ export async function fetchConversations(wallet) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     const headers = await Promise.race([
-      getAuthHeaders(wallet.mnemonic),
+      getAuthHeaders(wallet),
       new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('Timed out loading chat.')))),
     ]);
     const response = await fetch(
@@ -116,13 +116,13 @@ function localAgentReply(text, wallet) {
     return 'I can prepare a bridge transfer by checking the destination chain, address, token, and amount before you confirm.';
   }
   if (lower.includes('send') || lower.includes('transfer')) {
-    const hasAddress = /\b(qor1[a-z0-9]{8,}|0x[a-f0-9]{40})\b/i.test(text);
+    const hasAddress = /\bqor1[a-z0-9]{8,}\b/i.test(text);
     const hasAmount = /\b\d+(?:\.\d+)?\b/.test(text);
     if (hasAmount && !hasAddress) return 'Sure. What wallet address should I send it to?';
     return 'I can prepare a QOR transfer by checking the recipient, amount, and memo before you confirm.';
   }
   if (lower.includes('address') || lower.includes('wallet')) {
-    return `Your wallet has three derived accounts:\nNative: ${wallet.accounts.native.address}\nEVM: ${wallet.accounts.evm.address}\nSVM: ${wallet.accounts.svm.address}`;
+    return `Your QoreChain Native address is:\n${wallet.accounts.native.address}`;
   }
   if (lower.includes('rpc')) {
     return 'AEGIS starts on QoreChain Diana Testnet for new users. Transfers are signed in the app; switch networks in Settings when you need Mainnet.';
@@ -142,7 +142,7 @@ export async function sendAgentMessage({ text, history, wallet, conversationId, 
     };
   }
 
-  const authHeaders = await getAuthHeaders(wallet.mnemonic);
+  const authHeaders = await getAuthHeaders(wallet);
   const response = await fetch(`${API_BASE_URL}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -154,7 +154,6 @@ export async function sendAgentMessage({ text, history, wallet, conversationId, 
       selectedNetwork,
       swapEnabled,
       qoreAddress: wallet.accounts.native.address,
-      svmAddress: wallet.accounts.svm.address,
     }),
   });
 

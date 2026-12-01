@@ -1,6 +1,6 @@
 import * as Haptics from 'expo-haptics';
-import { ChevronLeft, Delete, Fingerprint, X } from 'lucide-react-native';
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Check, ChevronLeft, Delete, Fingerprint, X } from 'lucide-react-native';
+import { forwardRef, Fragment, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   Animated,
   BackHandler,
@@ -14,9 +14,10 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import Reanimated, { useAnimatedStyle, useSharedValue, withDelay, withRepeat, withSequence, withTiming } from 'react-native-reanimated';
+import { useI18n } from '../i18n';
+import Reanimated, { Extrapolation, interpolate, interpolateColor, useAnimatedStyle, useSharedValue, withDelay, withRepeat, withSequence, withTiming } from 'react-native-reanimated';
 import { authenticateBiometrics, setPin, tapHaptic, verifyPin } from '../authService';
-import { createWallet, restoreWallet } from '../qoreWallet';
+import { createWallet, discoverRecoveryAccounts, restoreWallet } from '../qoreWallet';
 import { useTheme } from '../ThemeContext';
 import { fonts, spacing } from '../theme';
 import { Button, dismissKeyboardAndWait, Eyebrow, IconBtn, LoadingDots, Notice, Pill, Sheet, SheetTextInput, SlideIn, useFocusGlow } from '../ui';
@@ -78,7 +79,7 @@ export function LandingScreen({ onStart, notice }: any) {
 }
 
 /**
- * "Name your wallet" step, shown right after the user picks create/import.
+ * "Name your account" step, shown right after the user picks create/import.
  * Validates duplicates inline (the sheet stays open on error); Skip proceeds
  * with no name. No autoFocus — focusing during the modal's open animation is
  * what caused ghost focus and unresponsive buttons.
@@ -115,9 +116,9 @@ export function WalletNameSheet({ visible, onClose, onSubmit, submitLabel = 'Con
 
   return (
     <Sheet visible={visible} onClose={onClose}>
-      <Eyebrow style={{ marginBottom: 6 }}>Name your wallet</Eyebrow>
+      <Eyebrow style={{ marginBottom: 6 }}>Name your account</Eyebrow>
       <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginBottom: 14 }}>
-        A label that helps you tell your wallets apart. You can change it anytime.
+        A label that helps you tell your accounts apart. You can change it anytime.
       </Text>
       <View
         style={[
@@ -171,17 +172,51 @@ export function WalletNameSheet({ visible, onClose, onSubmit, submitLabel = 'Con
  * presses while busy before navigating away themselves.
  */
 export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
-  { onComplete, createSub = 'Fresh keys, generated on this device.', onRestoreInputFocus, onRestoreInputBlur }: any,
+  {
+    onComplete,
+    createSub = 'Fresh keys, generated on this device.',
+    existingSources = [],
+    onRestoreInputFocus,
+    onRestoreInputBlur,
+    accountPickerSheet = false,
+  }: any,
   ref: any,
 ) {
   const { colors } = useTheme();
   const [mnemonic, setMnemonic] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'create' | 'scan' | 'restore'>('create');
   const [restoreOpen, setRestoreOpen] = useState(false);
+  const [existingOpen, setExistingOpen] = useState(false);
+  const [existingSource, setExistingSource] = useState<any>(null);
+  const [restoreType, setRestoreType] = useState<'unified' | 'native118'>('unified');
+  const [accounts, setAccounts] = useState<any[]>([]);
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const [error, setError] = useState('');
-  // Which action the pending name sheet belongs to: 'create' | 'import' | null
-  const [nameFor, setNameFor] = useState<'create' | 'import' | null>(null);
+  // Which action the pending name sheet belongs to. The phrase itself does not
+  // reveal which HD path the source wallet used, so imports stay explicit.
+  const [nameFor, setNameFor] = useState<'create' | 'importUnified' | 'importNative118' | 'existing' | null>(null);
   const [label, setLabel] = useState('');
+
+  const clearRestoreDraft = () => {
+    setMnemonic('');
+    setAccounts([]);
+    setSelectedIndex(0);
+    setError('');
+  };
+
+  const closeAccountPicker = () => {
+    setAccounts([]);
+    setSelectedIndex(0);
+    if (!accountPickerSheet) return;
+    setMnemonic('');
+    setError('');
+    setRestoreOpen(false);
+    if (existingSource) {
+      setExistingSource(null);
+      setExistingOpen(true);
+    }
+  };
 
   useImperativeHandle(
     ref,
@@ -189,18 +224,31 @@ export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
       /** True when the back press was consumed (busy, or phrase panel closed). */
       handleBack: () => {
         if (busy) return true;
+        if (accounts.length) {
+          closeAccountPicker();
+          return true;
+        }
         if (restoreOpen) {
           setRestoreOpen(false);
+          if (accountPickerSheet) {
+            clearRestoreDraft();
+            setExistingSource(null);
+          }
+          return true;
+        }
+        if (existingOpen) {
+          setExistingOpen(false);
           return true;
         }
         return false;
       },
     }),
-    [busy, restoreOpen],
+    [accountPickerSheet, accounts.length, busy, existingOpen, existingSource, restoreOpen],
   );
 
   const create = async (walletName: string) => {
     setBusy(true);
+    setBusyAction('create');
     setError('');
     // Key derivation blocks the JS thread for several seconds — wait for the
     // name sheet's close animation to finish and the busy modal to paint first.
@@ -214,14 +262,15 @@ export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
     }
   };
 
-  const restore = async () => {
-    const normalized = mnemonic.toLowerCase().trim().replace(/\s+/g, ' ');
+  const scan = async (source = existingSource) => {
+    const normalized = String(source?.mnemonic || mnemonic).toLowerCase().trim().replace(/\s+/g, ' ');
     const wordCount = normalized ? normalized.split(' ').length : 0;
     if (wordCount !== 12 && wordCount !== 24) {
       setError(`Please enter exactly 12 or 24 words (found ${wordCount}).`);
       return;
     }
     setBusy(true);
+    setBusyAction('scan');
     setError('');
     // Ghost-keyboard fix: the phrase textarea is usually still focused here —
     // wait for the keyboard to fully hide before derivation blocks the JS
@@ -229,13 +278,107 @@ export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
     await dismissKeyboardAndWait();
     await new Promise((resolve) => setTimeout(resolve, 200));
     try {
-      await onComplete(await restoreWallet(normalized), label);
+      const found = await discoverRecoveryAccounts(normalized, { derivationType: source?.derivationType || restoreType });
+      if (found.every((account: any) => account.unknown)) throw new Error('Account activity could not be checked. Try again.');
+      const derivationType = source?.derivationType || restoreType;
+      const matchingSource = source || existingSources.find((entry: any) => (
+        String(entry.mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ') === normalized
+        && entry.derivationType === derivationType
+      ));
+      const importedIndexes = new Set((matchingSource?.accountIndexes || []).map(Number));
+      const available = found.map((account) => ({ ...account, alreadyAdded: importedIndexes.has(account.accountIndex) }));
+      const detected = available.filter((account) => account.used);
+      const newDetected = detected.filter((account) => !account.alreadyAdded);
+      const candidates = newDetected.length
+        ? newDetected
+        : source
+          ? available.filter((account) => !account.alreadyAdded).slice(0, 1)
+          : detected.length
+            ? []
+            : available.filter((account) => account.accountIndex === 0 && !account.alreadyAdded);
+      const preferred = candidates[0];
+      if (!preferred) throw new Error('All available accounts from this recovery phrase are already on this device.');
+      setMnemonic(normalized);
+      setRestoreType(derivationType);
+      setAccounts(candidates);
+      setSelectedIndex(preferred.accountIndex);
     } catch (caught: any) {
-      setError(caught?.message || 'Invalid recovery phrase.');
+      setError(caught?.message || 'Could not check recovery accounts.');
     } finally {
       setBusy(false);
     }
   };
+
+  const completeRestore = async () => {
+    const selected = accounts.find((account) => account.accountIndex === selectedIndex);
+    if (!selected || selected.alreadyAdded) return;
+    setBusy(true);
+    setBusyAction('restore');
+    setError('');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    try {
+      await onComplete(await restoreWallet(mnemonic, { derivationType: restoreType, accountIndex: selectedIndex }), label);
+    } catch (caught: any) {
+      setError(caught?.message || 'Could not restore this account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const accountPicker = accounts.length ? (
+    <View style={{ marginTop: 14 }}>
+      {accounts.map((account) => {
+        const selected = selectedIndex === account.accountIndex;
+        const activeNetworks = (account.networks || [])
+          .filter((state: any) => state.used)
+          .map((state: any) => state.networkKey === 'mainnet' ? 'Mainnet' : state.networkKey === 'testnet' ? 'Testnet' : String(state.networkKey || ''))
+          .filter(Boolean);
+        const activityLabel = activeNetworks.length
+          ? `Activity found on ${activeNetworks.join(' and ')}`
+          : '';
+        return (
+          <Pressable
+            key={account.accountIndex}
+            disabled={account.alreadyAdded}
+            onPress={() => setSelectedIndex(account.accountIndex)}
+            style={({ pressed }) => ({
+              alignItems: 'center',
+              backgroundColor: selected ? colors.accentSoft : pressed ? colors.cardPressed : colors.surface,
+              borderColor: selected ? colors.accent : colors.border,
+              borderRadius: spacing.radiusSm,
+              borderWidth: 1,
+              flexDirection: 'row',
+              gap: 10,
+              marginBottom: 8,
+              opacity: account.alreadyAdded ? 0.55 : 1,
+              padding: 12,
+            })}
+          >
+            <View style={{ alignItems: 'center', alignSelf: 'center', backgroundColor: colors.card, borderColor: colors.border, borderRadius: 18, borderWidth: 1, height: 36, justifyContent: 'center', width: 36 }}>
+              <Text style={{ color: colors.accent, fontFamily: fonts.displaySemi, fontSize: 12, lineHeight: 14 }}>{account.accountIndex + 1}</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <View style={{ alignItems: 'center', flexDirection: 'row', gap: 7 }}>
+                <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 14 }}>Account {account.accountIndex + 1}</Text>
+                {account.alreadyAdded ? <Pill label="Added" /> : account.unknown ? <Pill label="Not checked" /> : null}
+              </View>
+              <Text numberOfLines={1} style={{ color: colors.subtle, fontFamily: fonts.monoRegular, fontSize: 10.5, marginTop: 4 }}>{account.address}</Text>
+              {!!activityLabel && <Text style={{ color: colors.positive, fontSize: 11.5, marginTop: 4 }}>{activityLabel}</Text>}
+            </View>
+            {selected && <Check color={colors.accent} size={18} strokeWidth={2.5} />}
+          </Pressable>
+        );
+      })}
+      <View style={{ gap: 10, marginTop: 10 }}>
+        <Button label={`${existingSource ? 'Create' : 'Restore'} Account ${selectedIndex + 1}`} onPress={completeRestore} disabled={busy} />
+        <Button
+          label={accountPickerSheet ? 'Close' : existingSource ? 'Back' : 'Back to recovery phrase'}
+          variant="secondary"
+          onPress={closeAccountPicker}
+        />
+      </View>
+    </View>
+  ) : null;
 
   return (
     <>
@@ -247,16 +390,48 @@ export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
         onPress={busy ? undefined : () => setNameFor('create')}
       />
 
+      {!!existingSources.length && (
+        <>
+          <View style={{ height: 12 }} />
+          <SetupOption
+            title="Use an existing recovery phrase"
+            sub="Add another account without creating a new backup."
+            onPress={busy || restoreOpen ? undefined : () => setExistingOpen((current) => !current)}
+          >
+            {existingOpen && (
+              <View style={{ marginTop: 14 }}>
+                {existingSources.map((source: any) => (
+                  <Pressable
+                    key={source.seedId}
+                    onPress={() => { setExistingSource(source); setNameFor('existing'); }}
+                    style={({ pressed }) => ({ backgroundColor: pressed ? colors.cardPressed : colors.surface, borderColor: colors.border, borderRadius: spacing.radiusSm, borderWidth: 1, marginTop: 8, padding: 12 })}
+                  >
+                    <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 14 }}>{source.accountLabels?.[0] || 'Recovery phrase'}</Text>
+                    <Text style={{ color: colors.subtle, fontSize: 12, marginTop: 4 }}>{source.accountIndexes.length} account{source.accountIndexes.length === 1 ? '' : 's'} · {source.derivationType === 'native118' ? 'QoreX / Keplr' : 'AEGIS'}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            {existingSource && restoreOpen && !accountPickerSheet && accountPicker}
+          </SetupOption>
+        </>
+      )}
+
       <View style={{ height: 12 }} />
 
-      <SetupOption
-        title="Import a recovery phrase"
-        sub="Restore a wallet from its 12 or 24 words."
-        onPress={busy || restoreOpen ? undefined : () => setNameFor('import')}
-      >
-        {restoreOpen && (
+      {(['unified', 'native118'] as const).map((type, index) => (
+        <Fragment key={type}>
+          {index > 0 && <View style={{ height: 12 }} />}
+          <SetupOption
+            title={type === 'unified' ? 'Import an AEGIS wallet' : 'Import a QoreX or Keplr wallet'}
+            sub={type === 'unified'
+              ? 'Restore an AEGIS unified recovery phrase.'
+              : 'Restore a native coin-type-118 recovery phrase.'}
+            onPress={busy || restoreOpen ? undefined : () => setNameFor(type === 'unified' ? 'importUnified' : 'importNative118')}
+          >
+            {restoreOpen && restoreType === type && !existingSource && (
           <View style={{ marginTop: 14 }}>
-            <TextInput
+            {!accounts.length && <TextInput
               style={{
                 backgroundColor: colors.surface,
                 borderColor: colors.border,
@@ -280,31 +455,59 @@ export const WalletSetupPanel = forwardRef(function WalletSetupPanel(
               multiline
               autoCapitalize="none"
               autoCorrect={false}
-            />
-            <Button label={busy ? 'Restoring…' : 'Restore wallet'} onPress={restore} disabled={busy} loading={busy} />
+            />}
+            {!accounts.length && <Button label={busy ? 'Checking accounts…' : 'Check accounts'} onPress={() => scan(null)} disabled={busy} loading={busy} />}
+            {!accountPickerSheet && accountPicker}
           </View>
-        )}
-      </SetupOption>
+            )}
+          </SetupOption>
+        </Fragment>
+      ))}
 
       <WalletNameSheet
         visible={Boolean(nameFor)}
         onClose={() => setNameFor(null)}
-        submitLabel={nameFor === 'create' ? 'Create wallet' : 'Continue'}
+        submitLabel={nameFor === 'create' ? 'Create wallet' : nameFor === 'existing' ? 'Create account' : 'Continue'}
         onSubmit={(walletName: string) => {
           const action = nameFor;
           setNameFor(null);
           setLabel(walletName);
           if (action === 'create') create(walletName);
-          else setRestoreOpen(true);
+          else if (action === 'existing') {
+            setRestoreType(existingSource?.derivationType || 'unified');
+            setExistingOpen(false);
+            setRestoreOpen(true);
+            scan(existingSource);
+          }
+          else {
+            setExistingSource(null);
+            setRestoreType(action === 'importNative118' ? 'native118' : 'unified');
+            if (accountPickerSheet) clearRestoreDraft();
+            setRestoreOpen(true);
+          }
         }}
       />
 
+      {accountPickerSheet && (
+        <Sheet visible={accounts.length > 0} onClose={closeAccountPicker}>
+          <Eyebrow style={{ marginBottom: 6 }}>Recovery accounts</Eyebrow>
+          <Text style={{ color: colors.text, fontFamily: fonts.display, fontSize: 20 }}>
+            {accounts.length === 1 ? 'Account found' : 'Accounts found'}
+          </Text>
+          {accountPicker}
+        </Sheet>
+      )}
+
       <WalletBusyModal
         visible={busy}
-        title={restoreOpen ? 'Restoring your wallet' : 'Creating your wallet'}
+        title={busyAction === 'scan' ? existingSource ? 'Preparing your new account' : 'Scanning active accounts' : busyAction === 'restore' ? existingSource ? 'Creating your account' : 'Restoring your account' : 'Creating your wallet'}
         sub={
-          restoreOpen
-            ? 'Restoring your wallet. This will only take a few seconds.'
+          busyAction === 'scan'
+            ? existingSource
+              ? 'Finding the next available account from this recovery phrase.'
+              : 'Looking for activity across the first 20 account indexes.'
+            : busyAction === 'restore'
+              ? 'Generating this account’s quantum-safe keys on your device.'
             : 'Generating your quantum-safe keys on this device. This will only take a few seconds.'
         }
       />
@@ -474,7 +677,7 @@ function SetupOption({ title, sub, busy, onPress, children }: any) {
     >
       <View style={{ alignItems: 'center', flexDirection: 'row', gap: 14 }}>
         <View style={{ flex: 1 }}>
-          <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 16 }}>
+          <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 15, lineHeight: 20 }}>
             {title}
           </Text>
           <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginTop: 4 }}>{sub}</Text>
@@ -816,7 +1019,10 @@ const PIN_SUCCESS = '#34C759';
 // 2 success (green), 3 failure (red).
 function PinDot({ filled, success, failure, index = 0, loading = false }: any) {
   const { colors } = useTheme();
-  const progress = useRef(new Animated.Value(filled ? 1 : 0)).current;
+  // UI-thread progress: a cold app launch keeps the JS thread busy (wallet
+  // restore, prefetches), which visibly stuttered the JS-driven fill-then-green
+  // sequence on biometric unlocks. Reanimated runs it on the UI thread.
+  const progress = useSharedValue(filled ? 1 : 0);
   const loadingPulse = useSharedValue(0);
   // Whether the ring was already filled BEFORE this settle. A biometric unlock
   // arrives empty → play fill-then-green; a typed PIN is already filled → go
@@ -826,18 +1032,15 @@ function PinDot({ filled, success, failure, index = 0, loading = false }: any) {
     const settled = success || failure;
     const target = failure ? 3 : success ? 2 : filled ? 1 : 0;
     if (settled && !wasFilled.current) {
-      Animated.sequence([
-        Animated.timing(progress, { toValue: 1, duration: 130, useNativeDriver: false }),
-        Animated.timing(progress, { toValue: target, duration: 190, delay: index * 26, useNativeDriver: false }),
-      ]).start();
+      progress.value = withSequence(
+        withTiming(1, { duration: 130 }),
+        withDelay(index * 26, withTiming(target, { duration: 190 })),
+      );
+    } else if (settled) {
+      // Stagger so the result reads as a left-to-right wave.
+      progress.value = withDelay(index * 26, withTiming(target, { duration: 200 }));
     } else {
-      Animated.timing(progress, {
-        toValue: target,
-        duration: settled ? 200 : 130,
-        // Stagger so the result reads as a left-to-right wave.
-        delay: settled ? index * 26 : 0,
-        useNativeDriver: false,
-      }).start();
+      progress.value = withTiming(target, { duration: 130 });
     }
     wasFilled.current = filled;
   }, [failure, filled, index, progress, success]);
@@ -861,47 +1064,46 @@ function PinDot({ filled, success, failure, index = 0, loading = false }: any) {
     );
   }, [index, loading, loadingPulse]);
 
-  const borderColor = progress.interpolate({
-    inputRange: [0, 1, 2, 3],
-    outputRange: [colors.faint, colors.text, PIN_SUCCESS, colors.negative],
-  });
-  const dotColor = progress.interpolate({
-    inputRange: [0, 1, 2, 3],
-    outputRange: [colors.text, colors.text, PIN_SUCCESS, colors.negative],
-  });
+  const ringStyle = useAnimatedStyle(() => ({
+    borderColor: interpolateColor(progress.value, [0, 1, 2, 3], [colors.faint, colors.text, PIN_SUCCESS, colors.negative]),
+    transform: [{ scale: interpolate(progress.value, [0, 1, 2, 3], [1, 1, 1.12, 1.06]) }],
+  }));
   // Inner dot grows in as the ring fills (nothing shown while empty).
-  const dotScale = progress.interpolate({ inputRange: [0, 0.5, 1, 2, 3], outputRange: [0, 0, 1, 1, 1] });
-  const dotOpacity = progress.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 0, 1], extrapolate: 'clamp' });
-  const ringScale = progress.interpolate({ inputRange: [0, 1, 2, 3], outputRange: [1, 1, 1.12, 1.06] });
+  const dotStyle = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(progress.value, [0, 1, 2, 3], [colors.text, colors.text, PIN_SUCCESS, colors.negative]),
+    opacity: interpolate(progress.value, [0, 0.5, 1], [0, 0, 1], Extrapolation.CLAMP),
+    transform: [{ scale: interpolate(progress.value, [0, 0.5, 1, 3], [0, 0, 1, 1]) }],
+  }));
   const loadingStyle = useAnimatedStyle(() => ({
     transform: [{ scale: 1 + loadingPulse.value * 0.55 }],
   }));
 
   return (
     <Reanimated.View style={loadingStyle}>
-      <AnimatedView
-        style={{
-          alignItems: 'center',
-          borderColor,
-          borderRadius: PIN_RING / 2,
-          borderWidth: 1.5,
-          height: PIN_RING,
-          justifyContent: 'center',
-          transform: [{ scale: ringScale }],
-          width: PIN_RING,
-        }}
+      <Reanimated.View
+        style={[
+          {
+            alignItems: 'center',
+            borderRadius: PIN_RING / 2,
+            borderWidth: 1.5,
+            height: PIN_RING,
+            justifyContent: 'center',
+            width: PIN_RING,
+          },
+          ringStyle,
+        ]}
       >
-        <AnimatedView
-          style={{
-            backgroundColor: dotColor,
-            borderRadius: PIN_INNER / 2,
-            height: PIN_INNER,
-            opacity: dotOpacity,
-            transform: [{ scale: dotScale }],
-            width: PIN_INNER,
-          }}
+        <Reanimated.View
+          style={[
+            {
+              borderRadius: PIN_INNER / 2,
+              height: PIN_INNER,
+              width: PIN_INNER,
+            },
+            dotStyle,
+          ]}
         />
-      </AnimatedView>
+      </Reanimated.View>
     </Reanimated.View>
   );
 }
@@ -947,6 +1149,7 @@ function ActionKey({ children, disabled, onPress }: any) {
 }
 
 export function AuthGateModal({ visible, auth, onClose, onAuthenticated }: any) {
+  const { t } = useI18n();
   const [pin, setPinValue] = useState('');
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
@@ -1018,8 +1221,8 @@ export function AuthGateModal({ visible, auth, onClose, onAuthenticated }: any) 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <PasscodeScaffold
-        title="Authorize"
-        subtitle="Unlock to continue"
+        title={t('Authorize')}
+        subtitle={t('Unlock to continue')}
         pinLength={pin.length}
         status={status}
         error={error}

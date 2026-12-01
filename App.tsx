@@ -1,11 +1,10 @@
 import './src/randomValues';
 import { IBMPlexMono_400Regular, IBMPlexMono_500Medium, IBMPlexMono_600SemiBold } from '@expo-google-fonts/ibm-plex-mono';
 import { Sora_500Medium, Sora_600SemiBold, Sora_700Bold, useFonts } from '@expo-google-fonts/sora';
-import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { ArrowLeftRight, BookUser, Bot, ChevronDown, ChevronRight, Fingerprint, Globe, History, MessageSquare, Plug, Settings, Wallet, WalletCards, X } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, AppState, Image, InteractionManager, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StatusBar as RNStatusBar, Text, View } from 'react-native';
+import { Animated, AppState, Easing, Image, InteractionManager, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StatusBar as RNStatusBar, Text, View } from 'react-native';
 import { BottomSheetModalProvider } from '@gorhom/bottom-sheet';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
@@ -43,7 +42,28 @@ import {
   setActiveWalletId,
 } from './src/walletStorage';
 
-SplashScreen.preventAutoHideAsync().catch(() => {});
+// No expo-splash-screen calls: this app does not use Expo's splash manager.
+// It shows the Android 12 system splash icon, which SystemUI renders through
+// its own blurry scaler at a size we cannot control. MainActivity draws a
+// custom overlay instead (showNativeSplashOverlay), and the theme's splash
+// icon is a transparent drawable.
+
+// The native overlay holds the logo STATIC at SPLASH_START_WIDTH. React grows
+// the SHARP logo from that exact size up to full — so the moving logo is the
+// crisp one, not a stretched native bitmap. SPLASH_START_WIDTH must equal
+// MainActivity's SPLASH_START_DP.
+const SPLASH_START_WIDTH = 96;
+const SPLASH_TARGET_WIDTH = 230;
+const SPLASH_TARGET_HEIGHT = 178;
+// Hold before growing, so the native overlay (which fades ~280ms after this
+// side paints) is gone first — otherwise the grow starts hidden behind it and
+// "pops" into view mid-animation. Applied as the Animated delay, on the native
+// driver, so a busy JS thread at startup can't push it late.
+const GROW_DELAY_MS = 320;
+const GROW_DURATION_MS = 520;
+// One-shot latch: once the grow has played, a later remount (e.g. the wallet
+// finishing load) shows the settled frame instead of replaying it.
+let introAnimationCompleted = false;
 
 /**
  * "Open in AEGIS" deeplinks: aegisai://browse?url=https://dapp.example
@@ -97,30 +117,77 @@ export default function App() {
 
 function Root({ fontsLoaded }: { fontsLoaded: boolean }) {
   const { colors, isDark } = useTheme();
-  const [introDone, setIntroDone] = useState(false);
-  const nativeSplashHidden = useRef(false);
+  const [introSettled, setIntroSettled] = useState(introAnimationCompleted);
+  return (
+    <View style={{ backgroundColor: colors.bg, flex: 1 }}>
+      <StatusBar style={isDark ? 'light' : 'dark'} />
+      {/* AegisApp is held back until the grow finishes. Mounting it in
+          parallel puts its startup work (wallet restore, key derivation, its
+          whole view tree) on the same UI thread the animation drives, and
+          that jank is visible in the grow. It would run in this window
+          anyway, so time-to-interactive barely moves. */}
+      {fontsLoaded && introSettled ? (
+        <UpdateGate>
+          <AegisApp />
+        </UpdateGate>
+      ) : null}
+      {(!fontsLoaded || !introSettled) ? (
+        <View pointerEvents="none" style={{ bottom: 0, left: 0, position: 'absolute', right: 0, top: 0 }}>
+          <IntroSplash onSettled={() => setIntroSettled(true)} />
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
-  useEffect(() => {
-    const timer = setTimeout(() => setIntroDone(true), 850);
-    return () => clearTimeout(timer);
-  }, []);
+/**
+ * React's grow — the SHARP logo going from SPLASH_START_WIDTH up to full.
+ *
+ * The native overlay (MainActivity) holds an identical small logo on top until
+ * ~280ms after this paints, then fades. So: this renders its small logo
+ * underneath (matched exactly), the overlay cross-fades between two identical
+ * pictures, and only after GROW_DELAY_MS — by which point the overlay is gone
+ * — does the grow play. The moving logo is therefore always this crisp one,
+ * never a native bitmap stretch.
+ */
+function IntroSplash({ onSettled }: { onSettled?: () => void }) {
+  const scale = useRef(new Animated.Value(
+    introAnimationCompleted ? 1 : SPLASH_START_WIDTH / SPLASH_TARGET_WIDTH,
+  )).current;
+  const started = useRef(false);
 
-  const hideNativeSplash = useCallback(() => {
-    if (nativeSplashHidden.current) return;
-    nativeSplashHidden.current = true;
-    SplashScreen.hideAsync().catch(() => {});
-  }, []);
+  // Kick the grow off the image's own onLoad, so it never starts before the
+  // logo is decoded and on screen (a view existing is not the same as pixels
+  // painted — starting earlier is what left a black beat / flicker).
+  const grow = useCallback(() => {
+    if (started.current) return;
+    started.current = true;
+    if (introAnimationCompleted) {
+      onSettled?.();
+      return;
+    }
+    Animated.timing(scale, {
+      delay: GROW_DELAY_MS,
+      duration: GROW_DURATION_MS,
+      easing: Easing.out(Easing.cubic),
+      toValue: 1,
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (!finished) return;
+      introAnimationCompleted = true;
+      onSettled?.();
+    });
+  }, [onSettled, scale]);
 
   return (
-    <View onLayout={hideNativeSplash} style={{ backgroundColor: colors.bg, flex: 1 }}>
-      <StatusBar style={isDark ? 'light' : 'dark'} />
-      {!fontsLoaded ? (
-        <IntroSplash />
-      ) : (
-        <UpdateGate>
-          <AegisApp introDone={introDone} />
-        </UpdateGate>
-      )}
+    <View style={{ alignItems: 'center', backgroundColor: '#000000', flex: 1, justifyContent: 'center' }}>
+      <Animated.Image
+        source={require('./assets/aegis/splash_logo.png')}
+        onLoad={grow}
+        fadeDuration={0}
+        style={{ height: SPLASH_TARGET_HEIGHT, transform: [{ scale }], width: SPLASH_TARGET_WIDTH }}
+        resizeMode="contain"
+      />
     </View>
   );
 }
@@ -180,40 +247,24 @@ function UpdateRequiredScreen() {
 }
 
 /**
- * Full-res in-app splash (the Flutter app used the same trick): black screen,
- * then after a 50ms beat the logo fades/scales in. Rendering the logo in-app
- * sidesteps Android 12's system splash-icon scaling — the source of the blur.
+ * The intro's END state, static. Used while the wallet loads, so that screen
+ * matches the frame the intro just settled on. It must NOT be animated:
+ * rendering that here ran a SECOND, independent grow underneath the overlay's
+ * one, and the two logos animating out of sync is what looked broken.
  */
-function IntroSplash({ settled = false }: { settled?: boolean }) {
-  const opacity = useRef(new Animated.Value(settled ? 1 : 0)).current;
-  const scale = useRef(new Animated.Value(settled ? 1 : 0.94)).current;
-  useEffect(() => {
-    if (settled) return undefined;
-    // One frame is enough to let the first paint commit before the fade begins;
-    // 50ms just added visible blank time before the logo appeared.
-    const timer = setTimeout(() => {
-      Animated.parallel([
-        Animated.timing(opacity, { toValue: 1, duration: 360, useNativeDriver: true }),
-        Animated.spring(scale, { toValue: 1, friction: 7, tension: 60, useNativeDriver: true }),
-      ]).start();
-    }, 16);
-    return () => clearTimeout(timer);
-  }, [opacity, scale, settled]);
+function SplashResting() {
   return (
     <View style={{ alignItems: 'center', backgroundColor: '#000000', flex: 1, justifyContent: 'center' }}>
-      {/* Original raster artwork (1020px glyph), shown at 260dp — physical
-          pixels stay below the source on any density, so it only ever
-          downscales. The traced-SVG render looked posterized; this doesn't. */}
-      <Animated.Image
+      <Image
         source={require('./assets/aegis/splash_logo.png')}
-        style={{ height: 178, opacity, transform: [{ scale }], width: 230 }}
+        style={{ height: SPLASH_TARGET_HEIGHT, width: SPLASH_TARGET_WIDTH }}
         resizeMode="contain"
       />
     </View>
   );
 }
 
-function AegisApp({ introDone }: { introDone: boolean }) {
+function AegisApp() {
   const { colors } = useTheme();
   const [wallet, setWallet] = useState<any>(null);
   const [auth, setAuth] = useState({ hasPin: false, biometricsEnabled: false, biometricsAvailable: false });
@@ -252,9 +303,9 @@ function AegisApp({ introDone }: { introDone: boolean }) {
   // must never run during a screen animation.
   useEffect(() => {
     if (!wallet?.mnemonic || !unlocked) return;
-    const task = InteractionManager.runAfterInteractions(() => warmAuthAccount(wallet.mnemonic));
+    const task = InteractionManager.runAfterInteractions(() => warmAuthAccount(wallet));
     return () => task.cancel();
-  }, [wallet?.mnemonic, unlocked]);
+  }, [wallet?.mnemonic, wallet?.accountIndex, unlocked]);
 
   // Session cache of derived wallets (deriving takes seconds) + the live
   // active id, so walletOps callbacks captured by pushed screens never go stale.
@@ -264,13 +315,16 @@ function AegisApp({ introDone }: { introDone: boolean }) {
   const activateEntry = async (entry: any) => {
     let derived = derivedRef.current.get(entry.id);
     if (!derived) {
-      derived = await restoreWallet(entry.mnemonic);
+      derived = await restoreWallet(entry.mnemonic, {
+        derivationType: entry.derivationType,
+        accountIndex: entry.accountIndex,
+      });
       derivedRef.current.set(entry.id, derived);
     }
-    const next = { ...derived, id: entry.id, label: entry.label };
+    const next = { ...derived, id: entry.id, seedId: entry.seedId, label: entry.label };
     // Derive the auth key before publishing the new wallet to the shell. This
     // keeps the Wallet Manager's switching state visible while JS is busy.
-    await warmAuthAccount(entry.mnemonic);
+    await warmAuthAccount(entry);
     activeIdRef.current = entry.id;
     await setActiveWalletId(entry.id);
     setWallet(next);
@@ -288,6 +342,8 @@ function AegisApp({ introDone }: { introDone: boolean }) {
         const entry = await addWallet({
           label,
           mnemonic,
+          derivationType: derived?.derivationType,
+          accountIndex: derived?.accountIndex,
           addressPreview: derived?.accounts?.native?.address || '',
         });
         if (derived) derivedRef.current.set(entry.id, derived);
@@ -339,10 +395,13 @@ function AegisApp({ introDone }: { introDone: boolean }) {
           const entry = wallets.find((item) => item.id === activeId) || wallets[0] || null;
           let loadedWallet = null;
           if (entry) {
-            const derived = await restoreWallet(entry.mnemonic);
+            const derived = await restoreWallet(entry.mnemonic, {
+              derivationType: entry.derivationType,
+              accountIndex: entry.accountIndex,
+            });
             derivedRef.current.set(entry.id, derived);
             activeIdRef.current = entry.id;
-            loadedWallet = { ...derived, id: entry.id, label: entry.label };
+            loadedWallet = { ...derived, id: entry.id, seedId: entry.seedId, label: entry.label };
           }
           if (!mounted) return;
           setWallet(loadedWallet);
@@ -445,7 +504,7 @@ function AegisApp({ introDone }: { introDone: boolean }) {
     if (activeIdRef.current) await walletOps.remove(activeIdRef.current);
   };
 
-  if (loading || !introDone) return <IntroSplash settled={introDone} />;
+  if (loading) return <SplashResting />;
 
   if (pendingWallet) {
     return (
@@ -473,16 +532,19 @@ function AegisApp({ introDone }: { introDone: boolean }) {
   // open when the app locked.
   const locked = auth.hasPin && !unlocked;
 
-  // On the first locked render there is no shell to preserve. Rendering the
-  // passcode screen directly avoids Android's delayed native-Modal measurement
-  // entirely; later background locks still use the overlay below.
-  if (locked && !shellMounted) {
-    return <LockScreen auth={auth} onUnlock={handleUnlock} />;
-  }
+  // On the first locked render there is no shell to preserve — but the shell
+  // is PRE-MOUNTED beneath the lock anyway, so unlock is instant (mounting the
+  // whole shell after the green sweep cost 2–3s on cold starts). The cold-start
+  // lock is a plain absolute overlay in the same tree — painted in the same
+  // frame as the shell, so the tab bar can never flash through; the Modal
+  // below is only for background locks, where natively-stacked sheets may
+  // need covering. Both branches keep MainShell at the same tree position,
+  // so unlocking never remounts it.
+  const coldStartLock = locked && !shellMounted;
 
   return (
     <View style={{ flex: 1 }}>
-      {shellMounted ? (
+      {shellMounted || coldStartLock ? (
         <MainShell
           wallet={wallet}
           auth={auth}
@@ -529,7 +591,7 @@ function AegisApp({ introDone }: { introDone: boolean }) {
           </View>
         </Modal>
       )}
-      {locked && (
+      {locked && !coldStartLock && (
         <Modal visible transparent={false} animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={() => {}}>
           {/* A Modal is its own native window, so the outer safe-area context
               doesn't reach it — its insets measure late and the keypad's bottom
@@ -539,6 +601,11 @@ function AegisApp({ introDone }: { introDone: boolean }) {
             <LockScreen auth={auth} onUnlock={handleUnlock} />
           </SafeAreaProvider>
         </Modal>
+      )}
+      {coldStartLock && (
+        <View style={{ bottom: 0, left: 0, position: 'absolute', right: 0, top: 0 }}>
+          <LockScreen auth={auth} onUnlock={handleUnlock} />
+        </View>
       )}
     </View>
   );

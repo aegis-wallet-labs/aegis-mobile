@@ -1,3 +1,5 @@
+import { swapActivity, swapMessage, type SwapUnits } from './swapActivity';
+import { fetchRemoteConfig, requireTestnetSwaps } from './remoteConfig';
 import {
   amm,
   bank,
@@ -6,14 +8,20 @@ import {
   buildRegisterPqcKeyMsg,
   createClient,
   deriveEvmAccount,
+  deriveNativeAccount,
+  deriveSvmAccount,
   deriveUnifiedAccount,
+  directSignerFromPrivateKey,
   AlgorithmDilithium5,
   buildHybridSignatureExtension,
   encodeHybridExtension,
   EthNativeSigner,
   ETHSECP256K1_PUBKEY_TYPE,
   HYBRID_SIG_TYPE_URL,
+  hybridSignBytes,
+  resolveSignBytesVersion,
   generateMnemonic,
+  generatePqcKeypair,
   getNetwork,
   keccak256,
   msg as qoreMsg,
@@ -23,23 +31,64 @@ import {
   qoreAddresses,
   pqcSign,
   qorechainRegistry,
+  ripemd160,
+  sha256,
+  signAndBroadcastHybrid,
+  validateMnemonic,
   fromBase,
   formatUnits,
+  bech32ToHex,
+  bytesToBech32,
+  hexToBech32,
   parseUnits,
   toBase,
   type NetworkName,
 } from '@qorechain/sdk';
+import { shake256 } from '@noble/hashes/sha3';
+import { utf8ToBytes } from '@noble/hashes/utils';
+import { mnemonicToAccount } from 'viem/accounts';
 import { createEvmClient, erc20, evmAccountFromPrivateKey, PRECOMPILE_ADDRESSES } from '@qorechain/evm';
-import { formatAmountDisplay, formatUsdDisplay, formatUsdPrice } from './format';
-import { getImportedTokens, getLocalTxs, getPriceChange24h, isPqcRegistered, markPqcRegistered, recordPriceSnapshot } from './walletStorage';
-import { createMemoInstruction, createSvmClient } from '@qorechain/svm';
-import { PublicKey } from '@solana/web3.js';
+import { formatAmountDisplay, formatUsdDisplay, formatUsdPrice, formatUsdPriceDetail } from './format';
+import { getImportedTokens, getLocalTxs, getPriceChange24h, isPqcRegistered, markPqcRegistered, recordPriceSnapshot, updateLocalTx } from './walletStorage';
+import {
+  TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMemoInstruction,
+  createSvmClient,
+  createTransferTokenInstruction,
+  getAssociatedTokenAddress,
+} from '@qorechain/svm';
+import { PublicKey, type TransactionInstruction } from '@solana/web3.js';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { AuthInfo, SignDoc, TxBody } from 'cosmjs-types/cosmos/tx/v1beta1/tx';
 import { PubKey } from 'cosmjs-types/cosmos/crypto/secp256k1/keys';
 import { MsgExecuteContract } from 'cosmjs-types/cosmwasm/wasm/v1/tx';
+import { MsgSend } from 'cosmjs-types/cosmos/bank/v1beta1/tx';
+import { isNativeActivity, isNativeToken, NATIVE_ONLY_ERROR, NATIVE_ONLY_LAUNCH } from './launchPolicy';
 
 export { fromBase };
+
+export type WalletDerivationType = 'unified' | 'native118';
+
+export function normalizeDerivationType(value: unknown): WalletDerivationType {
+  return value === 'native118' ? 'native118' : 'unified';
+}
+
+function normalizeAccountIndex(value: unknown) {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function walletDerivationOptions(source: any = {}) {
+  if (typeof source === 'string') {
+    return { mnemonic: source, derivationType: 'unified' as WalletDerivationType, accountIndex: 0 };
+  }
+  return {
+    mnemonic: String(source?.mnemonic || ''),
+    derivationType: normalizeDerivationType(source?.derivationType),
+    accountIndex: normalizeAccountIndex(source?.accountIndex),
+  };
+}
 
 /**
  * Native QOR transfers need one minimum network fee and may need a second one
@@ -83,13 +132,10 @@ function isSvm32ByteAddress(value) {
   return bytes.length === 32;
 }
 
-/** True for address formats supported by the wallet's current send paths. */
+/** Native-only launch: send surfaces accept QoreChain qor1 addresses. */
 export function isValidWalletAddress(address) {
   const value = String(address || '').trim();
-  if (!value) return false;
-  if (value.startsWith('qor1')) return isValidBech32(value, 'qor');
-  if (/^0x/i.test(value)) return isValidEvmAddress(value);
-  return isValidSvmAddress(value) || isSvm32ByteAddress(value);
+  return value.startsWith('qor1') && isValidBech32(value, 'qor');
 }
 
 /** QoreChain native and EVM addresses are two encodings of one 20-byte account. */
@@ -111,6 +157,85 @@ export function toNativeAddress(address) {
     throw new Error("SVM addresses can only receive on the SVM lane. Use the recipient's qor1 or 0x address.");
   }
   throw new Error('Enter a valid qor1 or 0x recipient address.');
+}
+
+export function toSvmAddress(address) {
+  const value = String(address || '').trim();
+  if (isValidBech32(value, 'qor')) return qoreAddresses({ cosmos: value }).svm;
+  if (isValidEvmAddress(value)) return qoreAddresses({ evm: value }).svm;
+  if (isValidSvmAddress(value) || isSvm32ByteAddress(value)) return value;
+  throw new Error('Enter a valid QoreChain or SVM recipient address.');
+}
+
+const METADATA_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
+
+function decodeBase64(value = '') {
+  const binary = atob(String(value || ''));
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+function readU64Le(bytes, offset) {
+  let value = 0n;
+  for (let index = 7; index >= 0; index -= 1) value = (value << 8n) | BigInt(bytes[offset + index] || 0);
+  return value;
+}
+
+function readBorshString(bytes, offset) {
+  if (offset + 4 > bytes.length) return { value: '', offset: bytes.length };
+  const length = (bytes[offset] || 0) | ((bytes[offset + 1] || 0) << 8) | ((bytes[offset + 2] || 0) << 16) | ((bytes[offset + 3] || 0) << 24);
+  const start = offset + 4;
+  const end = Math.min(start + Math.max(0, length), bytes.length);
+  return { value: new TextDecoder().decode(bytes.slice(start, end)).replace(/\0/g, '').trim(), offset: end };
+}
+
+async function svmAccountInfo(networkKey, address) {
+  const config = getNetworkConfig(networkKey);
+  if (!config.endpoints.svmRpc) throw new Error(`${config.shortName} has no SVM endpoint configured.`);
+  const response = await fetch(config.endpoints.svmRpc, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getAccountInfo', params: [address.toBase58(), { encoding: 'base64' }] }),
+  });
+  const payload: any = await response.json();
+  if (!response.ok || payload?.error) throw new Error(payload?.error?.message || 'SVM account lookup failed.');
+  const value = payload?.result?.value;
+  if (!value) return null;
+  const encoded = Array.isArray(value.data) ? value.data[0] : '';
+  return { owner: String(value.owner || ''), data: decodeBase64(encoded) };
+}
+
+async function svmTokenMetadata(networkKey, mint) {
+  try {
+    const [address] = PublicKey.findProgramAddressSync(
+      [new TextEncoder().encode('metadata'), METADATA_PROGRAM_ID.toBytes(), mint.toBytes()],
+      METADATA_PROGRAM_ID,
+    );
+    const account = await svmAccountInfo(networkKey, address);
+    if (!account || account.data.length < 69) return null;
+    let cursor = 65;
+    const name = readBorshString(account.data, cursor); cursor = name.offset;
+    const symbol = readBorshString(account.data, cursor);
+    return { name: name.value, symbol: symbol.value };
+  } catch {
+    return null;
+  }
+}
+
+function decimalToBaseUnits(amount, decimals) {
+  const clean = String(amount || '').trim();
+  if (!/^\d+(?:\.\d*)?$/.test(clean)) throw new Error('Enter a valid token amount.');
+  const [whole, fraction = ''] = clean.split('.');
+  if (fraction.length > decimals) throw new Error(`This token supports up to ${decimals} decimal places.`);
+  return BigInt(whole || '0') * (10n ** BigInt(decimals)) + BigInt(fraction.padEnd(decimals, '0') || '0');
+}
+
+function svmInstructionMessage(sender, instruction: TransactionInstruction) {
+  return qoreMsg.svm.executeProgram({
+    sender,
+    programId: instruction.programId.toBytes(),
+    accounts: instruction.keys.map((key) => ({ address: key.pubkey.toBytes(), isSigner: key.isSigner, isWritable: key.isWritable })),
+    data: new Uint8Array(instruction.data),
+  });
 }
 type NetworkKey = 'mainnet' | 'testnet';
 
@@ -250,10 +375,86 @@ export const rpcStatus = getRpcStatus(defaultNetworkKey);
 // on-chain token. New launches (e.g. QUSDT) appear automatically via balance
 // auto-discovery or manual import; never list tokens that don't exist yet.
 export const defaultTokens = [
-  { symbol: 'QOR', name: 'QoreChain', denom: 'uqor', balance: '0', vm: 'Native', decimals: 6, color: '#E8E0C2', tag: 'Native', priceLabel: 'No price', usdValue: '$0.00', addressModes: ['Native', 'EVM', 'SVM'] },
+  { symbol: 'QOR', name: 'QoreChain', denom: 'uqor', balance: '0', vm: 'Native', decimals: 6, color: '#E8E0C2', tag: 'Native', priceLabel: 'No price', usdValue: '$0.00', addressModes: ['Native'] },
 ];
 
 export const denomSymbols = { uqor: 'QOR', qusdt: 'QUSDT' };
+
+/**
+ * Decode a dapp's SIGN_MODE_DIRECT payload into the coins that would LEAVE the
+ * wallet. Without this an approval can only show opaque metadata (chain, byte
+ * size) while real funds move — the user has no way to see the spend.
+ * Fees are excluded; this is strictly what the messages themselves transfer.
+ */
+export function summarizeDappSignDoc(bodyB64) {
+  const empty = { spends: [], action: 'Native transaction', movesValue: false, messageCount: 0, contract: undefined, decoded: false };
+  try {
+    const body = TxBody.decode(b64ToBytes(String(bodyB64 || '')));
+    const collected = [];
+    const actions = [];
+    let contract;
+
+    const addCoin = (coin) => {
+      const denom = String(coin?.denom || '');
+      const amount = String(coin?.amount || '0');
+      if (!denom || !/^\d+$/.test(amount) || amount === '0') return;
+      collected.push({ denom, amount });
+    };
+
+    for (const message of body.messages) {
+      const type = String(message.typeUrl || '');
+      if (type === '/cosmwasm.wasm.v1.MsgExecuteContract') {
+        const decoded = MsgExecuteContract.decode(message.value);
+        contract = decoded.contract || contract;
+        // `funds` ride along with the call — this is what a dapp top-up
+        // spends, and what was previously invisible in the approval.
+        (decoded.funds || []).forEach(addCoin);
+        actions.push('Contract call');
+        continue;
+      }
+      if (type === '/cosmos.bank.v1beta1.MsgSend') {
+        const decoded = MsgSend.decode(message.value);
+        (decoded.amount || []).forEach(addCoin);
+        actions.push('Send');
+        continue;
+      }
+      if (type.endsWith('MsgExecuteProgram')) { actions.push('SVM transaction'); continue; }
+      if (/MsgEthereumTx/.test(type)) { actions.push('EVM transaction'); continue; }
+      if (/MsgRegisterAuthenticator/.test(type)) { actions.push('Link signer'); continue; }
+      if (/swap/i.test(type)) { actions.push('Swap'); continue; }
+      if (/MsgTransfer$/.test(type)) { actions.push('IBC transfer'); continue; }
+      actions.push(String(type.split('.').pop() || 'Transaction').replace(/^Msg/, ''));
+    }
+
+    // One line per denom, even when several messages spend the same token.
+    const merged = new Map();
+    for (const coin of collected) {
+      const previous = merged.get(coin.denom);
+      const total = previous ? (BigInt(previous.amount) + BigInt(coin.amount)).toString() : coin.amount;
+      merged.set(coin.denom, { denom: coin.denom, amount: total });
+    }
+
+    const spends = [...merged.values()].map((coin) => ({
+      denom: coin.denom,
+      amount: coin.amount,
+      symbol: symbolForDenom(coin.denom),
+      // Native denoms are 6dp. Anything else is shown raw rather than guessed
+      // at, so a displayed number is never silently wrong by 10^n.
+      display: /^u/.test(coin.denom) ? displayNativeBase(coin.amount, 6) : coin.amount,
+    }));
+
+    return {
+      spends,
+      action: actions[0] || 'Native transaction',
+      movesValue: spends.length > 0,
+      messageCount: body.messages.length,
+      contract,
+      decoded: true,
+    };
+  } catch {
+    return empty;
+  }
+}
 
 export function symbolForDenom(denom = '') {
   return denomSymbols[denom] || String(denom).replace(/^u/, '');
@@ -261,7 +462,7 @@ export function symbolForDenom(denom = '') {
 
 function metadataDecimals(metadata) {
   const display = metadata?.denom_units?.find((unit) => unit.denom === metadata.display);
-  return Number(display?.exponent) || 6;
+  return Number(display?.exponent ?? 6);
 }
 
 async function fetchNativeMetadata(client, denom) {
@@ -296,7 +497,7 @@ function displayNativeBase(amount, exponent = 6) {
 }
 
 function formatTokenBalance(token, amount) {
-  if (token.vm === 'Native') return displayNativeBase(amount, token.decimals || 6);
+  if (token.vm === 'Native') return displayNativeBase(amount, token.decimals ?? 6);
   try {
     return formatUnits(BigInt(amount || 0), token.decimals || 18);
   } catch {
@@ -317,38 +518,105 @@ function tokenUsdValue(token, balance, qorPriceUsd = null) {
   return '$0.00';
 }
 
-// There is no price oracle in the SDK; the on-chain source of truth is the
-// AMM pool itself. Quote 1 QOR -> QUSDT (a $1 stable) and cache for 60s.
-// Returns null until a pool with liquidity exists.
-const qorPriceCache = new Map();
+const MARKET_API_BASE_URL = process.env.EXPO_PUBLIC_API_BASE_URL || 'https://aegis-ai-api.fly.dev';
+const COINGECKO_QOR_URL = 'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=qorechain&price_change_percentage=24h&sparkline=false';
+type QorMarketQuote = { price: number | null; change24h: number | null; marketCapUsd: number | null; circulatingSupply: number | null; fullyDilutedValuationUsd: number | null; source: 'coingecko' | 'dex' | 'unavailable' };
+const qorMarketCache = new Map();
+const qorMarketInflight = new Map();
 
-async function fetchQorPriceUsd(networkKey) {
-  const cached = qorPriceCache.get(networkKey);
-  if (cached && Date.now() - cached.at < 60_000) return cached.price;
-  let price = null;
-  try {
-    const route = await fetchAmmRouteStatus({ networkKey, denomIn: 'uqor', denomOut: 'qusdt', amountIn: '1' });
-    if (route.available) {
-      const rawOut = route.quote?.amount_out ?? route.quote?.amountOut;
-      // The quote returns micro-QUSDT. Convert the integer amount through the
-      // SDK rather than floating-point division so the price cannot silently
-      // lose precision when pool liquidity or price scale changes.
-      const out = Number.parseFloat(fromBase(String(rawOut ?? '0'), { exponent: 6 }));
-      if (Number.isFinite(out) && out > 0) price = out;
-    }
-  } catch {}
-  qorPriceCache.set(networkKey, { price, at: Date.now() });
-  // Accrue history whenever a price is observed so the 24h trend has data.
-  if (price != null) recordPriceSnapshot(networkKey, price).catch?.(() => {});
-  return price;
+function positivePrice(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-/** Portfolio 24h trend (%) from locally accrued price snapshots; null until
- * both a live pool price and ≥1h of history exist. */
+function optionalNumber(value) {
+  if (value == null || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 5_000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: controller.signal });
+    if (!response.ok) throw new Error(`Request failed (${response.status})`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBackendQorMarket() {
+  const data = await fetchJsonWithTimeout(`${MARKET_API_BASE_URL}/api/market/qor`);
+  const price = positivePrice(data?.priceUsd);
+  if (price == null) throw new Error('Invalid backend QOR price');
+  return { price, change24h: optionalNumber(data?.change24h), marketCapUsd: optionalNumber(data?.marketCapUsd), circulatingSupply: optionalNumber(data?.circulatingSupply), fullyDilutedValuationUsd: optionalNumber(data?.fullyDilutedValuationUsd), source: 'coingecko' } as QorMarketQuote;
+}
+
+async function fetchCoinGeckoQorMarket() {
+  const data = await fetchJsonWithTimeout(COINGECKO_QOR_URL);
+  const market = Array.isArray(data) ? data[0] : null;
+  const price = positivePrice(market?.current_price);
+  if (price == null) throw new Error('Invalid CoinGecko QOR price');
+  return { price, change24h: optionalNumber(market?.price_change_percentage_24h), marketCapUsd: optionalNumber(market?.market_cap), circulatingSupply: optionalNumber(market?.circulating_supply), fullyDilutedValuationUsd: optionalNumber(market?.fully_diluted_valuation), source: 'coingecko' } as QorMarketQuote;
+}
+
+async function fetchDexQorMarket(networkKey) {
+  const route = await fetchAmmRouteStatus({ networkKey, denomIn: 'uqor', denomOut: 'qusdt', amountIn: '1' });
+  if (!route.available) return { price: null, change24h: null, marketCapUsd: null, circulatingSupply: null, fullyDilutedValuationUsd: null, source: 'unavailable' } as QorMarketQuote;
+  const rawOut = route.quote?.amount_out ?? route.quote?.amountOut;
+  const price = positivePrice(fromBase(String(rawOut ?? '0'), { exponent: 6 }));
+  return { price, change24h: null, marketCapUsd: null, circulatingSupply: null, fullyDilutedValuationUsd: null, source: price == null ? 'unavailable' : 'dex' } as QorMarketQuote;
+}
+
+async function fetchQorMarket(networkKey) {
+  if (networkKey === 'testnet') {
+    if ((await fetchRemoteConfig()).testnetQorPriceEnabled) return fetchQorMarket('mainnet');
+    return { price: null, change24h: null, marketCapUsd: null, circulatingSupply: null, fullyDilutedValuationUsd: null, source: 'unavailable' } as QorMarketQuote;
+  }
+  const cached = qorMarketCache.get(networkKey);
+  if (cached && Date.now() - cached.at < 60_000) return cached.quote;
+  const pending = qorMarketInflight.get(networkKey);
+  if (pending) return pending;
+
+  const request = (async () => {
+    let quote: QorMarketQuote | null = null;
+    if (networkKey === 'mainnet') {
+      try { quote = await fetchBackendQorMarket(); } catch {}
+      // Older deployments may expose only price/change. Supplement missing
+      // token statistics directly until the updated backend is deployed.
+      if (quote && (quote.marketCapUsd == null || quote.circulatingSupply == null || quote.fullyDilutedValuationUsd == null)) {
+        try { quote = await fetchCoinGeckoQorMarket(); } catch {}
+      }
+      if (!quote) {
+        try { quote = await fetchCoinGeckoQorMarket(); } catch {}
+      }
+    }
+    if (!quote) {
+      try { quote = await fetchDexQorMarket(networkKey); } catch {}
+    }
+    quote ||= { price: null, change24h: null, marketCapUsd: null, circulatingSupply: null, fullyDilutedValuationUsd: null, source: 'unavailable' };
+    qorMarketCache.set(networkKey, { quote, at: Date.now() });
+    if (quote.price != null) recordPriceSnapshot(networkKey, quote.price).catch?.(() => {});
+    return quote;
+  })().finally(() => qorMarketInflight.delete(networkKey));
+
+  qorMarketInflight.set(networkKey, request);
+  return request;
+}
+
+async function fetchQorPriceUsd(networkKey) {
+  return (await fetchQorMarket(networkKey)).price;
+}
+
+/** CoinGecko's 24h Mainnet change when available; otherwise the existing
+ * locally accrued DEX trend. */
 export async function fetchQorChange24h(networkKey = defaultNetworkKey) {
-  const price = await fetchQorPriceUsd(networkKey);
-  if (price == null) return null;
-  return getPriceChange24h(networkKey, price);
+  const quote = await fetchQorMarket(networkKey);
+  if (quote.change24h != null) return quote.change24h;
+  if (quote.price == null) return null;
+  return getPriceChange24h(networkKey === 'testnet' ? 'mainnet' : networkKey, quote.price);
 }
 
 export function inferRecipientVm(address = '') {
@@ -358,7 +626,17 @@ export function inferRecipientVm(address = '') {
   return 'SVM';
 }
 
-export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey) {
+export async function fetchQorTransferBalance(wallet, networkKey) {
+  const address = wallet?.accounts?.native?.address;
+  if (!address) throw new Error('Missing native wallet address.');
+  const rest = getNetworkConfig(networkKey).endpoints.rest.replace(/\/$/, '');
+  const url = `${rest}/cosmos/bank/v1beta1/balances/${encodeURIComponent(address)}/by_denom?denom=uqor`;
+  const { balance } = await fetchJsonWithTimeout(url, 10_000);
+  if (balance?.denom !== 'uqor' || !/^\d+$/.test(balance.amount)) throw new Error('Invalid QOR balance response.');
+  return { ...defaultTokens[0], balance: fromBase(balance.amount, { exponent: 6 }) };
+}
+
+export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey, includeMarket = true) {
 
   if (!wallet?.accounts) return defaultTokens;
 
@@ -371,21 +649,32 @@ export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey) 
   } catch {}
   const tokens = [
     ...defaultTokens,
-    ...imported.filter((token) => !defaultTokens.some((known) => known.denom === token.denom)),
+    ...imported.filter((token) => isNativeToken(token) && !defaultTokens.some((known) => known.denom === token.denom)),
   ].map((token) => ({ ...token, network: config.shortName, status: 'pending' }));
 
   let nativeBalances = [];
-  let qorPriceUsd = null;
-  try {
-    const [balancesResponse, price] = await Promise.all([
-      client.rest.getAllBalances(wallet.accounts.native.address),
-      fetchQorPriceUsd(config.key),
-    ]);
-    nativeBalances = balancesResponse?.balances || [];
-    qorPriceUsd = price;
-  } catch (caught) {
-    nativeBalances = [];
-  }
+let qorPriceUsd = null;
+let qorMarket = null;
+
+const [balancesResult, marketResult] = await Promise.allSettled([
+  client.rest.getAllBalances(wallet.accounts.native.address),
+  includeMarket ? fetchQorMarket(config.key) : Promise.resolve(null),
+]);
+
+if (balancesResult.status === 'rejected') {
+  throw balancesResult.reason instanceof Error
+    ? balancesResult.reason
+    : new Error('Unable to refresh wallet balances.');
+}
+
+if (balancesResult.status === 'fulfilled') {
+  nativeBalances = balancesResult.value?.balances || [];
+}
+
+if (marketResult.status === 'fulfilled' && marketResult.value) {
+  qorMarket = marketResult.value;
+  qorPriceUsd = marketResult.value.price;
+}
 
   const discoveredDenoms = nativeBalances
     .map((coin) => coin?.denom)
@@ -433,8 +722,23 @@ export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey) 
     } catch {}
   }
 
+  const svmBalances = new Map();
+  const svmTokens = tokens.filter((token) => token.svmMint);
+  if (svmTokens.length && config.endpoints.svmRpc) {
+    await Promise.all(svmTokens.map(async (token) => {
+      try {
+        const mint = new PublicKey(token.svmMint);
+        const owner = new PublicKey(wallet.accounts.svm.address);
+        const account = await svmAccountInfo(config.key, getAssociatedTokenAddress(mint, owner));
+        if (account && account.data.length >= 72) svmBalances.set(token.svmMint, readU64Le(account.data, 64).toString());
+      } catch {}
+    }));
+  }
+
   return tokens.map((token) => {
-    const raw = token.erc20Address
+    const raw = token.svmMint
+      ? svmBalances.get(token.svmMint) || '0'
+      : token.erc20Address
       ? erc20Balances.get(token.erc20Address) || '0'
       : tokenBalanceFromMap(token, nativeBalances);
     const balance = formatTokenBalance(token, raw);
@@ -449,6 +753,11 @@ export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey) 
       // Comma-grouped display string; `balance` stays raw for math.
       balanceDisplay: formatAmountDisplay(balance),
       priceLabel,
+      priceDetailLabel: token.symbol === 'QOR' && qorPriceUsd ? formatUsdPriceDetail(qorPriceUsd) : token.priceDetailLabel,
+      marketCapUsd: token.symbol === 'QOR' ? qorMarket?.marketCapUsd ?? null : null,
+      circulatingSupply: token.symbol === 'QOR' ? qorMarket?.circulatingSupply ?? null : null,
+      fullyDilutedValuationUsd: token.symbol === 'QOR' ? qorMarket?.fullyDilutedValuationUsd ?? null : null,
+      change24h: token.symbol === 'QOR' ? qorMarket?.change24h ?? null : null,
       usdValue: tokenUsdValue(token, balance, qorPriceUsd),
       status: 'live',
     };
@@ -459,9 +768,14 @@ export async function fetchWalletAssets(wallet, networkKey = defaultNetworkKey) 
  * Validate a token identifier against the chain before importing it.
  * - Native denoms: bank metadata gives symbol/name/decimals; supply confirms existence.
  * - 0x addresses: ERC-20 metadata read on the EVM lane.
+ * - SVM base58 addresses: SPL mint data + optional Metaplex metadata.
  */
 export async function lookupDenom(denom, networkKey = defaultNetworkKey) {
   const raw = String(denom || '').trim();
+
+  if (/^0x[0-9a-fA-F]{40}$/.test(raw) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw)) {
+    throw new Error('Only native QoreChain denoms are available right now.');
+  }
 
   if (/^0x[0-9a-fA-F]{40}$/.test(raw)) {
     const config = getNetworkConfig(networkKey);
@@ -483,9 +797,30 @@ export async function lookupDenom(denom, networkKey = defaultNetworkKey) {
     }
   }
 
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw)) {
+    try {
+      const mint = new PublicKey(raw);
+      const account = await svmAccountInfo(networkKey, mint);
+      if (!account || account.owner !== TOKEN_PROGRAM_ID.toBase58() || account.data.length < 46 || account.data[45] !== 1) throw new Error('not-mint');
+      const metadata = await svmTokenMetadata(networkKey, mint);
+      const mintAddress = mint.toBase58();
+      return {
+        exists: true,
+        kind: 'spl',
+        denom: `svm:${mintAddress}`,
+        svmMint: mintAddress,
+        symbol: (metadata?.symbol || `SVM-${mintAddress.slice(0, 4)}`).toUpperCase(),
+        name: metadata?.name || 'SVM token',
+        decimals: Number(account.data[44]),
+      };
+    } catch {
+      throw new Error('No SPL token mint was found at that address on the QoreChain SVM lane.');
+    }
+  }
+
   const clean = raw.toLowerCase();
   if (!/^[a-z][a-z0-9/:._-]{1,60}$/.test(clean)) {
-    throw new Error('Enter a native denom (e.g. "qusdt") or a 0x ERC-20 contract address.');
+    throw new Error('Enter a native denom, a 0x ERC-20 contract, or an SVM token mint address.');
   }
 
   const config = getNetworkConfig(networkKey);
@@ -531,7 +866,7 @@ export async function fetchWalletNfts(wallet, networkKey = defaultNetworkKey) {
   }
 }
 
-export async function submitNftTransfer({ mnemonic, classId, id, toAddress, networkKey = defaultNetworkKey }) {
+export async function submitNftTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, classId, id, toAddress, networkKey = defaultNetworkKey }) {
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
   const receiver = String(toAddress || '').trim();
   if (!/^qor1[0-9a-z]{10,}$/i.test(receiver)) {
@@ -544,7 +879,7 @@ export async function submitNftTransfer({ mnemonic, classId, id, toAddress, netw
     throw new Error('Network connection is unavailable. Try again later.');
   }
 
-  const account = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
   const message = {
     typeUrl: '/cosmos.nft.v1beta1.MsgSend',
     value: { classId: String(classId), id: String(id), sender: account.cosmos, receiver },
@@ -555,8 +890,10 @@ export async function submitNftTransfer({ mnemonic, classId, id, toAddress, netw
 
   const result = await submitHybridMessages({
     mnemonic,
+    derivationType,
+    accountIndex,
     messages: [message],
-    memo: 'Aegis AI Wallet NFT',
+    memo: '',
     networkKey: config.key,
   });
   const txHash = result.transactionHash;
@@ -568,10 +905,75 @@ export async function submitNftTransfer({ mnemonic, classId, id, toAddress, netw
   };
 }
 
-function transferDetailsFromTx(tx, address) {
+function transferDetailsFromTx(tx, address, units: SwapUnits) {
   try {
-    const message = (tx?.tx?.body?.messages || [])[0] || {};
+    const messages = tx?.tx?.body?.messages || [];
+    const swap = swapActivity(tx, address, units);
+    if (swap) return swap;
+    const message = messages[0] || {};
     const type = String(message['@type'] || '');
+    const messageType = (entry) => String(entry?.['@type'] || '');
+    const delegateMessage = messages.find((entry) => /MsgDelegate$/.test(messageType(entry)));
+    const undelegateMessage = messages.find((entry) => /MsgUndelegate$/.test(messageType(entry)));
+    const redelegateMessage = messages.find((entry) => /MsgBeginRedelegate$/.test(messageType(entry)));
+    const rewardMessages = messages.filter((entry) => /MsgWithdrawDelegatorReward$/.test(messageType(entry)));
+    const stakingMessage = delegateMessage || undelegateMessage || redelegateMessage;
+    const stakingCoin = stakingMessage?.amount || {};
+    const stakingAmount = stakingCoin?.amount ? displayNativeBase(stakingCoin.amount, 6) : '';
+
+    // Restaking is one atomic tx: withdraw one or more reward messages, then
+    // delegate the claimed amount. Detect the combination before inspecting
+    // only the first message so Activity never mislabels it as a plain claim.
+    if (rewardMessages.length && delegateMessage) {
+      return {
+        kind: 'stake',
+        title: 'Rewards restaked',
+        transactionType: 'Restake rewards',
+        symbol: 'QOR',
+        amount: stakingAmount,
+        validatorAddress: delegateMessage.validator_address,
+      };
+    }
+    if (undelegateMessage) {
+      return {
+        kind: 'stake',
+        title: 'Unstaking started',
+        transactionType: 'Unstake',
+        symbol: symbolForDenom(stakingCoin.denom || 'uqor'),
+        amount: stakingAmount,
+        validatorAddress: undelegateMessage.validator_address,
+      };
+    }
+    if (redelegateMessage) {
+      return {
+        kind: 'stake',
+        title: 'Stake moved',
+        transactionType: 'Move stake',
+        symbol: symbolForDenom(stakingCoin.denom || 'uqor'),
+        amount: stakingAmount,
+        validatorAddress: redelegateMessage.validator_src_address,
+        destinationValidatorAddress: redelegateMessage.validator_dst_address,
+      };
+    }
+    if (delegateMessage) {
+      return {
+        kind: 'stake',
+        title: 'Delegated',
+        transactionType: 'Delegate',
+        symbol: symbolForDenom(stakingCoin.denom || 'uqor'),
+        amount: stakingAmount,
+        validatorAddress: delegateMessage.validator_address,
+      };
+    }
+    if (rewardMessages.length) {
+      return {
+        kind: 'stake',
+        title: 'Rewards claimed',
+        transactionType: 'Claim rewards',
+        symbol: 'QOR',
+        validatorAddress: rewardMessages.length === 1 ? rewardMessages[0].validator_address : '',
+      };
+    }
     if (type.endsWith('MsgSend')) {
       const outgoing = message.from_address === address;
       const coin = (message.amount || [])[0] || {};
@@ -599,6 +1001,11 @@ function transferDetailsFromTx(tx, address) {
     if (type.endsWith('MsgExecuteContract')) return { kind: 'contract', title: 'Contract call', symbol: 'QOR' };
     if (/MsgEthereumTx/.test(type)) return { kind: 'contract', title: 'EVM transaction', symbol: 'QOR' };
     if (/RegisterAuthenticator/i.test(type)) return { kind: 'security', title: 'Signer linked', symbol: 'QOR' };
+    if (/RevokeAuthenticator/i.test(type)) return { kind: 'security', title: 'Signer removed', symbol: 'QOR' };
+    if (/MsgCrossVMCall/.test(type)) return { kind: 'contract', title: 'Cross-VM call', symbol: 'QOR' };
+    if (/MsgStoreCode|MsgInstantiateContract/.test(type)) return { kind: 'contract', title: 'Contract deploy', symbol: 'QOR' };
+    if (/MsgVote|MsgSubmitProposal/.test(type)) return { kind: 'gov', title: 'Governance', symbol: 'QOR' };
+    if (/MsgTransfer$/.test(type)) return { kind: 'bridge', title: 'IBC transfer', symbol: 'QOR' };
     if (/swap/i.test(type)) {
       const coin = message.token_in || {};
       return {
@@ -612,10 +1019,13 @@ function transferDetailsFromTx(tx, address) {
   return {};
 }
 
-function parseTxResponses(response, config, source, address) {
+function parseTxResponses(response, config, source, address, units: SwapUnits, fallbackSymbol = 'QOR') {
   return (response?.tx_responses || []).map((tx) => ({
     hash: tx.txhash,
     title: source,
+    // QOR unless the parsed message says otherwise: fees are always uqor, so
+    // no QoreChain tx is "token-less".
+    symbol: fallbackSymbol,
     // Plain "Failed" in lists — "(7)" reads like a count; the numeric code
     // is carried separately for the detail screen.
     status: Number(tx.code || 0) === 0 ? 'Success' : 'Failed',
@@ -623,7 +1033,7 @@ function parseTxResponses(response, config, source, address) {
     height: tx.height,
     timestamp: tx.timestamp,
     explorerUrl: txExplorerUrl(config, tx.txhash),
-    ...transferDetailsFromTx(tx, address),
+    ...transferDetailsFromTx(tx, address, units),
   }));
 }
 
@@ -652,29 +1062,32 @@ export async function fetchWalletActivity(wallet, networkKey = defaultNetworkKey
   const address = wallet.accounts.native.address;
   const rows = [];
 
-  try {
-    const sent = await queryNativeTxs(client, `message.sender='${address}'`);
-    rows.push(...parseTxResponses(sent, config, 'Transaction', address));
-  } catch (caught) {}
-
-  try {
-    const received = await queryNativeTxs(client, `transfer.recipient='${address}'`);
-    rows.push(...parseTxResponses(received, config, 'Transaction', address));
-  } catch (caught) {}
-
-  try {
-    const svmClient = createSvmClient({ endpoints: { svmRpc: config.endpoints.svmRpc } });
-    const signatures = await svmClient.getSignaturesForAddress(new PublicKey(wallet.accounts.svm.address), { limit: 5 });
-    rows.push(...(signatures || []).map((entry) => ({
-      hash: entry.signature,
-      title: 'SVM transaction',
-      status: entry.err ? 'Failed' : 'Confirmed',
-      height: entry.slot,
-      timestamp: entry.blockTime ? new Date(entry.blockTime * 1000).toISOString() : '',
-      explorerUrl: txExplorerUrl(config, entry.signature),
-    })));
-  } catch (caught) {}
-
+  const history = await Promise.all([
+    queryNativeTxs(client, `message.sender='${address}'`).catch(() => null),
+    queryNativeTxs(client, `transfer.recipient='${address}'`).catch(() => null),
+  ]);
+  const units: SwapUnits = new Map([['uqor', { symbol: 'QOR', decimals: 6 }]]);
+  const metadataRequests = new Map<string, Promise<void>>();
+  const loadUnit = (denom: string) => {
+    if (!denom || units.has(denom)) return;
+    if (!metadataRequests.has(denom)) {
+      metadataRequests.set(denom, fetchNativeMetadata(client, denom).then(meta => {
+        const unit = meta?.denom_units?.find(u => u.denom === meta.display);
+        if (meta?.base === denom && unit && Number.isInteger(unit.exponent) && unit.exponent >= 0 && unit.exponent <= 255) {
+          units.set(denom, { symbol: meta.symbol || denom, decimals: unit.exponent });
+        }
+      }));
+    }
+    return metadataRequests.get(denom);
+  };
+  const loadSwapUnits = async tx => {
+    const msg = swapMessage(tx, address);
+    if (msg) await Promise.all([loadUnit(msg.token_in?.denom), loadUnit(msg.denom_out)]);
+  };
+  for (const page of history) {
+    await Promise.all((page?.tx_responses || []).map(loadSwapUnits));
+    rows.push(...parseTxResponses(page, config, 'Transaction', address, units));
+  }
 
   // Merge locally-tracked sends (pending / failed / just-confirmed) so they
   // always appear — even before, or when they never reach, on-chain history.
@@ -682,32 +1095,95 @@ export async function fetchWalletActivity(wallet, networkKey = defaultNetworkKey
   // dedup for a matching hash; failed/pending locals keep their own row.
   try {
     const local = await getLocalTxs(networkKey, address);
+    const timestampedLocal = await Promise.all(local.map(async (entry) => {
+      if (entry.kind === 'swap' && entry.hash) {
+        let receipt = rows.find(row => row.hash?.toUpperCase() === entry.hash.toUpperCase() && row.swap);
+        const needsDetails = !entry.swap?.outputSymbol || (entry.status === 'Success' && !entry.swap?.received);
+        if (!receipt && (needsDetails || entry.status === 'Pending')) {
+          // A saved swap can be older than both pages of recent account history.
+          try {
+            const data = await client.rest.get<{ tx_response?: { txhash?: string } }>('/cosmos/tx/v1beta1/txs/' + entry.hash);
+            if (data?.tx_response?.txhash?.toUpperCase() === entry.hash.toUpperCase()) {
+              await loadSwapUnits(data.tx_response);
+              [receipt] = parseTxResponses({ tx_responses: [data.tx_response] }, config, 'Transaction', address, units);
+            }
+          } catch {}
+        }
+        if (receipt?.swap) {
+          const patch = { status: receipt.status, height: receipt.height, timestamp: receipt.timestamp,
+            errorCode: receipt.errorCode, amount: receipt.amount, symbol: receipt.symbol, swap: receipt.swap };
+          if (entry.status !== receipt.status || entry.timestamp !== receipt.timestamp ||
+              JSON.stringify(entry.swap) !== JSON.stringify(receipt.swap)) {
+            await updateLocalTx(networkKey, address, entry.id, patch).catch(() => {});
+          }
+          return { ...entry, ...patch };
+        }
+      }
+      if (!entry.timestamp && entry.hash && !/^pending$/i.test(entry.status || '') && !entry.hash.startsWith('0x')) {
+        try {
+          const response: any = await client.rest.get(`/cosmos/tx/v1beta1/txs/${entry.hash}`);
+          const chainTimestamp = String(response?.tx_response?.timestamp || '');
+          if (chainTimestamp) {
+            updateLocalTx(networkKey, address, entry.id, { timestamp: chainTimestamp }).catch(() => {});
+            return { ...entry, timestamp: chainTimestamp };
+          }
+        } catch {}
+      }
+      return entry;
+    }));
     rows.push(
-      ...local.map((entry) => ({
+      ...timestampedLocal.map((entry) => ({
+        id: entry.id,
+        swap: entry.swap,
         hash: entry.hash || entry.id,
         title: entry.title || 'Transaction',
         errorCode: entry.errorCode || '',
         status: entry.status || 'Pending',
         kind: entry.kind,
+        transactionType: entry.transactionType,
         symbol: entry.symbol,
         amount: entry.amount,
         counterparty: entry.counterparty,
+        validatorAddress: entry.validatorAddress,
+        destinationValidatorAddress: entry.destinationValidatorAddress,
         explorerUrl: entry.explorerUrl || (entry.hash ? txExplorerUrl(config, entry.hash) : ''),
-        height: '',
-        timestamp: new Date(entry.at || Date.now()).toISOString(),
+        height: entry.height || '',
+        // Pending entries may show submission time. Settled entries only show
+        // a chain timestamp resolved above, never the local button-tap time.
+        timestamp: entry.timestamp || (/^pending$/i.test(entry.status || '') ? new Date(entry.at || Date.now()).toISOString() : undefined),
       })),
     );
   } catch (caught) {}
 
-  const seen = new Set();
-  const unique = rows.filter((row) => {
-    if (!row.hash || seen.has(row.hash)) return false;
-    seen.add(row.hash);
+  // Chain rows are pushed first. Merge matching local rows by canonical hash
+  // so the chain status, height and timestamp always win while richer local
+  // transfer labels can fill any generic fields.
+  const byHash = new Map<string, any>();
+  for (const row of rows) {
+    if (!row.hash || !isNativeActivity(row)) continue;
     // Failed duplicate key registrations are protocol noise (the key was
     // already registered) — confusing in a user's history, so drop them.
-    if (row.kind === 'security' && /fail/i.test(row.status || '')) return false;
-    return true;
-  });
+    if (row.kind === 'security' && /fail/i.test(row.status || '')) continue;
+    const key = String(row.hash).startsWith('local_') ? String(row.hash) : String(row.hash).trim().toUpperCase();
+    const existing = byHash.get(key);
+    if (!existing) {
+      byHash.set(key, row);
+      continue;
+    }
+    byHash.set(key, {
+      ...row,
+      ...existing,
+      title: existing.title === 'Transaction' && row.title && row.title !== 'Transaction' ? row.title : existing.title,
+      kind: existing.kind || row.kind,
+      transactionType: existing.transactionType || row.transactionType,
+      symbol: existing.symbol || row.symbol,
+      amount: existing.amount || row.amount,
+      counterparty: existing.counterparty || row.counterparty,
+      validatorAddress: existing.validatorAddress || row.validatorAddress,
+      destinationValidatorAddress: existing.destinationValidatorAddress || row.destinationValidatorAddress,
+    });
+  }
+  const unique = [...byHash.values()];
   unique.sort((a, b) => {
     if (a.timestamp && b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
     return Number(b.height || 0) - Number(a.height || 0);
@@ -715,78 +1191,51 @@ export async function fetchWalletActivity(wallet, networkKey = defaultNetworkKey
   return unique.slice(0, 12);
 }
 
-export async function fetchAmmRouteStatus({ networkKey = defaultNetworkKey, poolId = '1', denomIn = 'uqor', denomOut = 'uusdc', amountIn = '0', amountOut = '0', mode = 'exact-in' } = {}) {
-  const config = getNetworkConfig(networkKey);
-  const client = createClient({ network: config.preset, endpoints: sdkEndpointOverrides(config.key) });
-  const normalizedPoolId = String(poolId || '1');
-  const baseAmountIn = toBase(normalizeAmount(amountIn));
+type AmmPool = { id: string; token_a: string; token_b: string; status: string; reserve_a: string; reserve_b: string };
 
+async function activeAmmPools(client): Promise<AmmPool[]> {
+  const [settings, markets] = await Promise.all([
+    client.rest.get('/qorechain/amm/v1/params'),
+    client.rest.get('/qorechain/amm/v1/pools'),
+  ]);
+  if (settings?.params?.enabled !== true) throw new Error('The AMM is disabled.');
+  return markets.pools.filter((p: AmmPool) => p.status === 'active' && BigInt(p.reserve_a) > 0n && BigInt(p.reserve_b) > 0n);
+}
+
+export async function fetchSwapAssets(networkKey) {
+  if (networkKey !== 'testnet') return [];
+  const client = createClient({ network: 'testnet', endpoints: sdkEndpointOverrides('testnet') });
+  const pools = await activeAmmPools(client);
+  const denoms = [...new Set(pools.flatMap(p => [p.token_a, p.token_b]))];
+  const assets = await Promise.all(denoms.map(async denom => {
+    if (denom === 'uqor') return defaultTokens[0];
+    const meta = await fetchNativeMetadata(client, denom);
+    const unit = meta?.denom_units?.find(u => u.denom === meta.display);
+    if (meta?.base !== denom || !unit || !Number.isInteger(unit.exponent) || unit.exponent < 0 || unit.exponent > 255) return null;
+    return { denom, decimals: unit.exponent, symbol: meta.symbol || denom, name: meta.display, vm: 'Native', balance: '0' };
+  }));
+  return assets.filter(Boolean);
+}
+
+export async function fetchAmmRouteStatus({ networkKey = defaultNetworkKey, poolId = '', denomIn = 'uqor', denomOut = 'uusdc', amountIn = '0', amountOut = '0', mode = 'exact-in', inputDecimals = 6, outputDecimals = 6 } = {}) {
   try {
-    const params: any = await client.rest.get('/qorechain/amm/v1/params');
-    if (params?.params?.enabled === false) {
-      return {
-        available: false,
-        poolId: normalizedPoolId,
-        denomIn,
-        denomOut,
-        source: '/qorechain/amm/v1/params',
-        detail: 'Swaps are not available on this network yet.',
-        params,
-      };
-    }
-  } catch (caught) {}
-
-  let resolvedPoolId = normalizedPoolId;
-  try {
-    const pools: any = await client.rest.get('/qorechain/amm/v1/pools');
-    const list = pools?.pools || [];
-    if (Array.isArray(list) && list.length === 0) {
-      return {
-        available: false,
-        poolId: resolvedPoolId,
-        denomIn,
-        denomOut,
-        source: '/qorechain/amm/v1/pools',
-        detail: 'This pair is not available yet. Swaps will turn on automatically when it is ready.',
-        pools: list,
-      };
-    }
-    // Resolve the pool that actually holds this pair (schema-agnostic match on
-    // the pool's denom strings) instead of assuming pool 1.
-    if (Array.isArray(list)) {
-      const matched = list.find((pool) => {
-        const blob = JSON.stringify(pool || {});
-        return blob.includes(`"${denomIn}"`) && blob.includes(`"${denomOut}"`);
-      });
-      if (matched) resolvedPoolId = String(matched.id ?? matched.pool_id ?? resolvedPoolId);
-    }
-  } catch (caught) {}
-
-  const quotePath = mode === 'exact-out'
-    ? `/qorechain/amm/v1/quote_exact_out/${encodeURIComponent(resolvedPoolId)}/${encodeURIComponent(denomOut)}/${encodeURIComponent(toBase(normalizeAmount(amountOut || amountIn)))}`
-    : `/qorechain/amm/v1/quote_exact_in/${encodeURIComponent(resolvedPoolId)}/${encodeURIComponent(denomIn)}/${encodeURIComponent(baseAmountIn)}`;
-
-  try {
-    const quote: any = await client.rest.get(quotePath);
-    return {
-      available: true,
-      poolId: resolvedPoolId,
-      denomIn,
-      denomOut,
-      source: quotePath,
-      detail: 'Quote endpoint responded. Use amount_out/fee to set minimum output before signing.',
-      quote,
-    };
-  } catch (caught) {
-    return {
-      available: false,
-      poolId: resolvedPoolId,
-      denomIn,
-      denomOut,
-      source: quotePath,
-      detail: 'A price is not available for this amount right now. Try again later or enter a different amount.',
-      error: caught?.message || String(caught),
-    };
+    const config = getNetworkConfig(networkKey);
+    const client = createClient({ network: config.preset, endpoints: sdkEndpointOverrides(config.key) });
+    const pools = await activeAmmPools(client);
+    const pool = pools.find(p => (p.token_a === denomIn && p.token_b === denomOut) || (p.token_b === denomIn && p.token_a === denomOut));
+    if (!pool || denomIn === denomOut) throw new Error('No active pool for this pair.');
+    const exactIn = mode === 'exact-in';
+    const side = exactIn ? 'in' : 'out';
+    const amount = decimalToBaseUnits(exactIn ? amountIn : amountOut, exactIn ? inputDecimals : outputDecimals);
+    if (amount <= 0n) throw new Error('Enter a positive amount.');
+    const denom = encodeURIComponent(exactIn ? denomIn : denomOut);
+    const path = `/qorechain/amm/v1/quote/exact_${side}?pool_id=${encodeURIComponent(pool.id)}&denom_${side}=${denom}&amount_${side}=${amount}`;
+    const quote: any = await client.rest.get(path);
+    const result = exactIn ? quote.amount_out : quote.amount_in;
+    if (!/^[1-9]\d*$/.test(String(result))) throw new Error('The chain returned no executable quote.');
+    return { available: true, poolId: pool.id, denomIn, denomOut, quote, detail: 'Live QoreChain quote.' };
+  } catch (error) {
+    return { available: false, poolId, denomIn, denomOut, quote: null, detail: error.message || 'Quote unavailable.' };
   }
 }
 export function shortAddress(address, head = 8, tail = 6) {
@@ -799,23 +1248,25 @@ export function shortAddress(address, head = 8, tail = 6) {
 // The backend requires proof of address ownership: an EIP-191 signature over
 // "AEGIS Auth v1\n{address}\n{timestamp}" made with the wallet's EVM key.
 // Only the signature travels — no key material ever leaves the device.
-let cachedAuthAccount: { mnemonic: string; account: any } | null = null;
+let cachedAuthAccount: { cacheKey: string; account: any } | null = null;
 
 // Single-flight: key derivation (PBKDF2) blocks the JS thread for ~1s, so
 // concurrent callers must share one in-flight derivation instead of each
 // missing the cache and deriving again.
-let pendingAuthAccount: { mnemonic: string; promise: Promise<any> } | null = null;
+let pendingAuthAccount: { cacheKey: string; promise: Promise<any> } | null = null;
 
-async function getEvmViemAccount(mnemonic) {
-  if (cachedAuthAccount?.mnemonic === mnemonic) return cachedAuthAccount.account;
-  if (pendingAuthAccount?.mnemonic === mnemonic) return pendingAuthAccount.promise;
+async function getEvmViemAccount(source) {
+  const { mnemonic, accountIndex } = walletDerivationOptions(source);
+  const cacheKey = `${accountIndex}.${mnemonic}`;
+  if (cachedAuthAccount?.cacheKey === cacheKey) return cachedAuthAccount.account;
+  if (pendingAuthAccount?.cacheKey === cacheKey) return pendingAuthAccount.promise;
   const promise = (async () => {
-    const derived = await deriveEvmAccount(mnemonic);
+    const derived = await deriveEvmAccount(mnemonic, { accountIndex });
     const { privateKeyToAccount } = await import('viem/accounts');
-    cachedAuthAccount = { mnemonic, account: privateKeyToAccount(hexFromBytes(derived.privateKey)) };
+    cachedAuthAccount = { cacheKey, account: privateKeyToAccount(hexFromBytes(derived.privateKey)) };
     return cachedAuthAccount.account;
   })();
-  pendingAuthAccount = { mnemonic, promise };
+  pendingAuthAccount = { cacheKey, promise };
   try {
     return await promise;
   } finally {
@@ -825,12 +1276,12 @@ async function getEvmViemAccount(mnemonic) {
 
 // Pre-derive the auth signing key off the critical path (fire-and-forget
 // after unlock) so the first authed request doesn't stall the UI.
-export function warmAuthAccount(mnemonic) {
-  return getEvmViemAccount(mnemonic).catch(() => {});
+export function warmAuthAccount(source) {
+  return getEvmViemAccount(source).catch(() => {});
 }
 
-export async function getAuthHeaders(mnemonic) {
-  await getEvmViemAccount(mnemonic);
+export async function getAuthHeaders(source) {
+  await getEvmViemAccount(source);
   const address = cachedAuthAccount.account.address.toLowerCase();
   const timestamp = String(Date.now());
   const signature = await cachedAuthAccount.account.signMessage({
@@ -848,33 +1299,34 @@ export async function getAuthHeaders(mnemonic) {
 // the native-side work. QoreChain's EVM lane is PQC-exempt, so standard EVM
 // signing is exactly what the chain expects for dapp interactions.
 
-export async function dappSignMessage(mnemonic, data) {
-  const account = await getEvmViemAccount(mnemonic);
+export async function dappSignMessage(walletSource, data) {
+  const account = await getEvmViemAccount(walletSource);
   const message =
     typeof data === 'string' && data.startsWith('0x') ? { raw: data } : String(data ?? '');
   return account.signMessage({ message });
 }
 
-export async function dappSignRawHash(mnemonic, hash) {
+export async function dappSignRawHash(walletSource, hash) {
   if (!/^0x[0-9a-fA-F]{64}$/.test(String(hash))) {
     const error: any = new Error('eth_sign requires a 32-byte 0x-prefixed hash.');
     error.code = 4200;
     throw error;
   }
-  const account = await getEvmViemAccount(mnemonic);
+  const account = await getEvmViemAccount(walletSource);
   return account.sign({ hash: hash as `0x${string}` });
 }
 
-export async function dappSignTypedData(mnemonic, typedDataJson) {
-  const account = await getEvmViemAccount(mnemonic);
+export async function dappSignTypedData(walletSource, typedDataJson) {
+  const account = await getEvmViemAccount(walletSource);
   const typed = typeof typedDataJson === 'string' ? JSON.parse(typedDataJson) : typedDataJson;
   return account.signTypedData(typed);
 }
 
-export async function dappSendTransaction(mnemonic, tx, networkKey = defaultNetworkKey) {
+export async function dappSendTransaction(walletSource, tx, networkKey = defaultNetworkKey) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   const config = getNetworkConfig(networkKey);
   if (!config.endpoints.evmRpc) throw new Error(`${config.shortName} EVM JSON-RPC endpoint is unavailable.`);
-  const account = await getEvmViemAccount(mnemonic);
+  const account = await getEvmViemAccount(walletSource);
   const evmClient = await createEvmClient({ rpcUrl: config.endpoints.evmRpc, chainId: config.evmChainId });
   const walletClient = evmClient.getWalletClient(account);
   const request: any = { account, chain: evmClient.chain, to: tx.to ? toEvmAddress(tx.to) : tx.to };
@@ -889,10 +1341,11 @@ export async function dappSendTransaction(mnemonic, tx, networkKey = defaultNetw
 
 // eth_signTransaction: sign but do NOT broadcast — returns the raw signed tx
 // hex. Missing fields (nonce/gas/fees/chainId) are filled from the network.
-export async function dappSignTransaction(mnemonic, tx, networkKey = defaultNetworkKey) {
+export async function dappSignTransaction(walletSource, tx, networkKey = defaultNetworkKey) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   const config = getNetworkConfig(networkKey);
   if (!config.endpoints.evmRpc) throw new Error(`${config.shortName} EVM JSON-RPC endpoint is unavailable.`);
-  const account = await getEvmViemAccount(mnemonic);
+  const account = await getEvmViemAccount(walletSource);
   const evmClient = await createEvmClient({ rpcUrl: config.endpoints.evmRpc, chainId: config.evmChainId });
   const walletClient = evmClient.getWalletClient(account);
   const request: any = { account, chain: evmClient.chain, to: tx.to ? toEvmAddress(tx.to) : tx.to };
@@ -925,22 +1378,23 @@ const b64ToBytes = (b64) => {
 // signDirect — so behaving exactly like Keplr here is the protocol-correct
 // wallet role; the quantum layer is applied dapp-side per the SDK's design.
 
-export async function dappCosmosGetKey(mnemonic, networkKey = defaultNetworkKey) {
-  const unified = await getUnifiedAccount(mnemonic);
+export async function dappCosmosGetKey(walletSource, networkKey = defaultNetworkKey) {
+  const account = await getWalletAccount(walletSource);
   return {
     name: 'AEGIS Wallet',
     algo: 'secp256k1',
-    bech32Address: unified.cosmos,
-    pubKeyB64: bytesToB64(bytesFromHex(unified.publicKey)),
+    bech32Address: account.cosmos,
+    pubKeyB64: bytesToB64(accountPublicKeyBytes(account)),
   };
 }
 
-export async function dappCosmosExecuteContract(mnemonic, networkKey, request) {
+export async function dappCosmosExecuteContract(walletSource, networkKey, request) {
   const config = getNetworkConfig(networkKey);
   if (request?.chainId && request.chainId !== config.chainId) {
     throw new Error(`AEGIS is connected to ${config.chainId}; the dapp requested ${request.chainId}.`);
   }
-  const unified = await getUnifiedAccount(mnemonic);
+  const walletOptions = walletDerivationOptions(walletSource);
+  const account = await getWalletAccount(walletOptions);
   const contract = String(request?.contract || '').trim();
   const msg = request?.message;
   if (!isValidBech32(contract, 'qor')) throw new Error('The contract address is invalid.');
@@ -955,15 +1409,15 @@ export async function dappCosmosExecuteContract(mnemonic, networkKey, request) {
   }) : [];
   if (funds.length > 8) throw new Error('Too many contract funds were requested.');
   const result = await submitHybridMessages({
-    mnemonic,
+    ...walletOptions,
     networkKey,
-    memo: String(request?.memo || 'Aegis dapp contract call').slice(0, 256),
+    memo: String(request?.memo || '').slice(0, 256),
     gasFloor: 800000,
     registryTypes: [['/cosmwasm.wasm.v1.MsgExecuteContract', MsgExecuteContract]],
     messages: [{
       typeUrl: '/cosmwasm.wasm.v1.MsgExecuteContract',
       value: MsgExecuteContract.fromPartial({
-        sender: unified.cosmos,
+        sender: account.cosmos,
         contract,
         msg: new TextEncoder().encode(JSON.stringify(msg)),
         funds,
@@ -973,19 +1427,32 @@ export async function dappCosmosExecuteContract(mnemonic, networkKey, request) {
   return result.transactionHash;
 }
 
-export async function dappCosmosSignDirect(mnemonic, networkKey, { signerAddress, bodyB64, authB64, chainId, accountNumber }) {
+export async function dappCosmosSignDirect(walletSource, networkKey, { signerAddress, bodyB64, authB64, chainId, accountNumber }) {
   const config = getNetworkConfig(networkKey);
   if (chainId && chainId !== config.chainId) {
     throw new Error(`AEGIS is connected to ${config.chainId}; the dapp requested ${chainId}.`);
   }
-  const unified = await getUnifiedAccount(mnemonic);
-  if (signerAddress && signerAddress !== unified.cosmos) {
+  const account = await getWalletAccount(walletSource);
+  if (signerAddress && signerAddress !== account.cosmos) {
     throw new Error('The requested Native signer does not match this wallet.');
   }
+
+  // Dapp-relayed transactions (Keplr/CosmJS: connect, THEN later call
+  // execute()) never send a registration message of their own — so unlike an
+  // app-initiated send, nothing here would otherwise register the PQC key
+  // before this tx's hybrid extension is checked. The chain then rejects with
+  // "account has no PQC key" (code 8, codespace pqc). Register first, exactly
+  // like an app-initiated broadcast does.
+  const freshSequence = await ensurePqcRegistered(config, account);
 
   // Convert a normal Keplr/CosmJS request to QoreChain's eth-native hybrid form
   // so dapps do not need any Aegis-specific transaction integration.
   const incomingBody = TxBody.decode(b64ToBytes(bodyB64));
+  if (NATIVE_ONLY_LAUNCH && incomingBody.messages.some((message) =>
+    /MsgExecuteProgram$|MsgEthereumTx/.test(String(message.typeUrl || ''))
+  )) {
+    throw new Error(NATIVE_ONLY_ERROR);
+  }
   const baseBody = TxBody.fromPartial({
     messages: incomingBody.messages,
     memo: incomingBody.memo,
@@ -996,24 +1463,28 @@ export async function dappCosmosSignDirect(mnemonic, networkKey, { signerAddress
   const b0 = TxBody.encode(baseBody).finish();
   const authInfo = AuthInfo.decode(b64ToBytes(authB64));
   if (authInfo.signerInfos.length !== 1) throw new Error('AEGIS supports one Native signer per transaction.');
+  const native118 = account.derivationType === 'native118';
+  const publicKeyType = native118 ? '/cosmos.crypto.secp256k1.PubKey' : ETHSECP256K1_PUBKEY_TYPE;
+  const publicKeyBytes = accountPublicKeyBytes(account);
   authInfo.signerInfos[0].publicKey = {
-    typeUrl: ETHSECP256K1_PUBKEY_TYPE,
-    value: PubKey.encode(PubKey.fromPartial({ key: bytesFromHex(unified.publicKey) })).finish(),
+    typeUrl: publicKeyType,
+    value: PubKey.encode(PubKey.fromPartial({ key: publicKeyBytes })).finish(),
   };
+  // The dapp fetched its sequence BEFORE calling in here — if registration
+  // just ran, that captured value is now stale by exactly one (the
+  // registration tx consumed it), so the corrected next sequence replaces it.
+  if (freshSequence !== undefined) authInfo.signerInfos[0].sequence = freshSequence;
   const canonicalAuthInfo = AuthInfo.encode(authInfo).finish();
-  const framed = new Uint8Array(8 + b0.length + canonicalAuthInfo.length);
-  const view = new DataView(framed.buffer);
-  view.setUint32(0, b0.length);
-  framed.set(b0, 4);
-  view.setUint32(4 + b0.length, canonicalAuthInfo.length);
-  framed.set(canonicalAuthInfo, 8 + b0.length);
+  const resolvedChainId = config.chainId;
+  const version = await resolveSignBytesVersion({ chainId: resolvedChainId, rest: config.endpoints.rest });
+  const framed = hybridSignBytes(version, resolvedChainId, b0, canonicalAuthInfo);
   // Standard Keplr dapps do not send a separate key-registration message.
   // Carry the key in the first hybrid signature so QoreChain auto-registers it
   // atomically with the protected dapp transaction.
   const hybrid = encodeHybridExtension(buildHybridSignatureExtension({
     algorithmId: AlgorithmDilithium5,
-    signature: pqcSign(unified.pqc.secretKey, framed),
-    publicKey: unified.pqc.publicKey,
+    signature: pqcSign(account.pqc.secretKey, framed),
+    publicKey: account.pqc.publicKey,
   }));
   const finalBody = TxBody.encode(TxBody.fromPartial({
     messages: baseBody.messages,
@@ -1022,22 +1493,22 @@ export async function dappCosmosSignDirect(mnemonic, networkKey, { signerAddress
     extensionOptions: [...baseBody.extensionOptions, hybrid],
     nonCriticalExtensionOptions: baseBody.nonCriticalExtensionOptions,
   })).finish();
-  const resolvedChainId = chainId || config.chainId;
   const acctNumber = BigInt(String(accountNumber ?? '0'));
   const signDocBytes = SignDoc.encode(SignDoc.fromPartial({ bodyBytes: finalBody, authInfoBytes: canonicalAuthInfo, chainId: resolvedChainId, accountNumber: acctNumber })).finish();
-  const signature = secp256k1.sign(keccak256(signDocBytes), bytesFromHex(unified.privateKey)).toCompactRawBytes();
+  const signatureHash = native118 ? sha256(signDocBytes) : keccak256(signDocBytes);
+  const signature = secp256k1.sign(signatureHash, accountPrivateKeyBytes(account)).toCompactRawBytes();
   return {
     signed: { bodyB64: bytesToB64(finalBody), authB64: bytesToB64(canonicalAuthInfo), chainId: resolvedChainId, accountNumber: String(acctNumber) },
-    signature: { pub_key: { type: ETHSECP256K1_PUBKEY_TYPE, value: bytesToB64(bytesFromHex(unified.publicKey)) }, signature: bytesToB64(signature) },
+    signature: { pub_key: { type: publicKeyType, value: bytesToB64(publicKeyBytes) }, signature: bytesToB64(signature) },
   };
 }
-export async function dappCosmosSignArbitrary(mnemonic, networkKey, { chainId, signerAddress, data, dataB64 }) {
+export async function dappCosmosSignArbitrary(walletSource, networkKey, { chainId, signerAddress, data, dataB64 }) {
   const config = getNetworkConfig(networkKey);
   if (chainId && chainId !== config.chainId) {
     throw new Error(`AEGIS is connected to ${config.chainId}; the dapp requested ${chainId}.`);
   }
-  const unified = await getUnifiedAccount(mnemonic);
-  if (signerAddress && signerAddress !== unified.cosmos) {
+  const account = await getWalletAccount(walletSource);
+  if (signerAddress && signerAddress !== account.cosmos) {
     throw new Error('The requested Native signer does not match this wallet.');
   }
   const messageBytes = dataB64 ? b64ToBytes(dataB64) : new TextEncoder().encode(String(data || ''));
@@ -1048,16 +1519,23 @@ export async function dappCosmosSignArbitrary(mnemonic, networkKey, { chainId, s
     memo: '',
     msgs: [{
       type: 'sign/MsgSignData',
-      value: { data: bytesToB64(messageBytes), signer: unified.cosmos },
+      value: { data: bytesToB64(messageBytes), signer: account.cosmos },
     }],
     sequence: '0',
   };
   // This is the canonical Amino JSON layout emitted by CosmJS serializeSignDoc.
   const signBytes = new TextEncoder().encode(JSON.stringify(signDoc));
-  const signature = secp256k1.sign(keccak256(signBytes), bytesFromHex(unified.privateKey)).toCompactRawBytes();
+  const native118 = account.derivationType === 'native118';
+  const signature = secp256k1.sign(
+    native118 ? sha256(signBytes) : keccak256(signBytes),
+    accountPrivateKeyBytes(account),
+  ).toCompactRawBytes();
   return {
     signature: bytesToB64(signature),
-    pub_key: { type: ETHSECP256K1_PUBKEY_TYPE, value: bytesToB64(bytesFromHex(unified.publicKey)) },
+    pub_key: {
+      type: native118 ? 'tendermint/PubKeySecp256k1' : ETHSECP256K1_PUBKEY_TYPE,
+      value: bytesToB64(accountPublicKeyBytes(account)),
+    },
   };
 }
 
@@ -1082,10 +1560,12 @@ function svmSignOnlyUnavailable(): never {
 }
 
 export async function dappSvmSignMessage(_mnemonic, _messageB64) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   return svmSignOnlyUnavailable();
 }
 
 export async function dappSvmSignTransaction(_mnemonic, _txB64, _versioned = false) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   return svmSignOnlyUnavailable();
 }
 
@@ -1126,14 +1606,16 @@ async function svmMessagesFromTxBytes(sender, txB64, versioned) {
 
 /** Phantom-style signAndSendTransaction: relay the tx's instructions on-chain
  * (atomic — one tx body) with the hybrid PQC signature. Returns the hash. */
-export async function dappSvmSignAndSend(mnemonic, txB64, versioned = false, networkKey = defaultNetworkKey) {
-  const account = await getUnifiedAccount(mnemonic);
+export async function dappSvmSignAndSend(walletSource, txB64, versioned = false, networkKey = defaultNetworkKey) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
+  const walletOptions = walletDerivationOptions(walletSource);
+  const account = await getWalletAccount(walletOptions);
   const messages = await svmMessagesFromTxBytes(account.cosmos, txB64, versioned);
   if (!messages.length) throw new Error('The SVM transaction contains no instructions.');
   const result = await submitHybridMessages({
-    mnemonic,
+    ...walletOptions,
     messages,
-    memo: 'Aegis SVM relay',
+    memo: '',
     networkKey,
     gasFloor: 900000,
   });
@@ -1159,28 +1641,132 @@ export async function dappRpcRequest(method, params = [], networkKey = defaultNe
 }
 
 export async function createWallet() {
-  return restoreWallet(generateMnemonic(128));
+  return restoreWallet(generateMnemonic(128), { derivationType: 'unified', accountIndex: 0 });
 }
 
-export async function restoreWallet(rawMnemonic) {
+export async function restoreWallet(rawMnemonic, options: any = {}) {
   const mnemonic = rawMnemonic.trim().replace(/\s+/g, ' ').toLowerCase();
-  if (mnemonic.split(' ').length < 12) {
+  if (!validateMnemonic(mnemonic)) {
     throw new Error('Enter a valid 12 or 24 word recovery phrase.');
   }
+  const derivationType = normalizeDerivationType(options.derivationType);
+  const accountIndex = normalizeAccountIndex(options.accountIndex);
 
-  // QoreChain Wallet exposes one canonical three-rail account. Its SVM view
-  // is the SDK's padded unified address, not the unrelated Solana HD account.
-  const unified = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
 
   return {
     mnemonic,
+    derivationType,
+    accountIndex,
     accounts: {
-      native: { label: 'Native', address: unified.cosmos },
-      evm: { label: 'EVM', address: unified.evm },
-      svm: { label: 'SVM', address: unified.svm },
+      native: { label: 'Native', address: account.cosmos },
+      // QoreX/Keplr imports use separate standard HD keys for the EVM and SVM
+      // accounts. They remain internal during the native-only launch and must
+      // never be presented as alternate encodings of the coin-118 address.
+      evm: { label: 'EVM', address: account.evm },
+      svm: { label: 'SVM', address: account.svm },
     },
     createdAt: new Date().toISOString(),
   };
+}
+
+export const RECOVERY_ACCOUNT_SCAN_LIMIT = 20;
+
+function recoveryAccountPreviews(mnemonic: string, derivationType: WalletDerivationType, limit: number) {
+  // `deriveNativeAccount` / `deriveEvmAccount` each convert the mnemonic into a
+  // BIP-39 seed. Calling either helper twenty times repeats the expensive seed
+  // work twenty times on mobile. Build the HD root once, then derive the exact
+  // same documented paths for indexes 0..19.
+  const root = mnemonicToAccount(mnemonic, { path: 'm' as any }).getHdKey();
+  return Array.from({ length: limit }, (_, accountIndex) => {
+    const coinType = derivationType === 'native118' ? 118 : 60;
+    const node = root.derive(`m/44'/${coinType}'/0'/0/${accountIndex}`);
+    if (!node.publicKey) throw new Error(`Could not derive account ${accountIndex + 1}.`);
+
+    if (derivationType === 'native118') {
+      return {
+        accountIndex,
+        address: bytesToBech32(ripemd160(sha256(node.publicKey)), 'qor'),
+      };
+    }
+
+    const uncompressed = secp256k1.ProjectivePoint.fromHex(node.publicKey).toRawBytes(false);
+    const addressBytes = keccak256(uncompressed.slice(1)).slice(-20);
+    const evmAddress = `0x${Array.from(addressBytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+    return { accountIndex, address: qoreAddresses({ evm: evmAddress }).cosmos };
+  });
+}
+
+async function recoveryAccountState(address: string, networkKey: string) {
+  const rest = getNetworkConfig(networkKey).endpoints.rest.replace(/\/$/, '');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`${rest}/cosmos/auth/v1beta1/accounts/${encodeURIComponent(address)}`, {
+      signal: controller.signal,
+    });
+    if (response.ok) {
+      let balance = '0';
+      try {
+        const balanceResponse = await fetch(`${rest}/cosmos/bank/v1beta1/balances/${encodeURIComponent(address)}/by_denom?denom=uqor`, {
+          signal: controller.signal,
+        });
+        if (balanceResponse.ok) {
+          const data = await balanceResponse.json();
+          balance = fromBase(String(data?.balance?.amount || '0'), { exponent: 6 });
+        }
+      } catch {}
+      return { networkKey: getNetworkConfig(networkKey).key, used: true, balance };
+    }
+    if (response.status === 400 || response.status === 404) {
+      return { networkKey: getNetworkConfig(networkKey).key, used: false, balance: '0' };
+    }
+    throw new Error(`Account lookup failed (${response.status}).`);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Derives address-only previews for indexes 0..19, then checks both QoreChain
+ * networks for account existence. It deliberately avoids PQC key generation;
+ * the expensive full account is derived only after the user selects an index.
+ */
+export async function discoverRecoveryAccounts(
+  rawMnemonic: string,
+  options: { derivationType?: unknown; limit?: number } = {},
+) {
+  const mnemonic = String(rawMnemonic || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!validateMnemonic(mnemonic)) throw new Error('Enter a valid 12 or 24 word recovery phrase.');
+  const derivationType = normalizeDerivationType(options.derivationType);
+  const limit = Math.min(RECOVERY_ACCOUNT_SCAN_LIMIT, Math.max(1, normalizeAccountIndex(options.limit || RECOVERY_ACCOUNT_SCAN_LIMIT)));
+  const previews = recoveryAccountPreviews(mnemonic, derivationType, limit);
+
+  // Both networks still have to be checked: activity on either one makes the
+  // account recoverable. Keep request concurrency bounded so neither public
+  // endpoint is flooded while the expensive seed conversion remains one-time.
+  const results: any[] = [];
+  for (let offset = 0; offset < previews.length; offset += 10) {
+    const batch = previews.slice(offset, offset + 10);
+    const checked = await Promise.all(batch.map(async (preview) => {
+      const networkResults = await Promise.allSettled([
+        recoveryAccountState(preview.address, 'mainnet'),
+        recoveryAccountState(preview.address, 'testnet'),
+      ]);
+      const states = networkResults
+        .filter((result): result is PromiseFulfilledResult<any> => result.status === 'fulfilled')
+        .map((result) => result.value);
+      return {
+        ...preview,
+        derivationType,
+        used: states.some((state) => state.used),
+        unknown: states.length < 2,
+        networks: states,
+      };
+    }));
+    results.push(...checked);
+  }
+  return results;
 }
 
 export function getNetworkSummary(networkKey?: string | null) {
@@ -1189,7 +1775,6 @@ export function getNetworkSummary(networkKey?: string | null) {
   const overrides = sdkEndpointOverrides(config.key);
   const client = createClient({ network: config.preset, endpoints: overrides });
   const endpoints = { ...preset.endpoints, ...overrides };
-  const svmClient = createSvmClient({ endpoints });
   return {
     chainId: client.network.chainId,
     evmChainId: config.evmChainId,
@@ -1198,7 +1783,7 @@ export function getNetworkSummary(networkKey?: string | null) {
     baseCoin: client.network.coin.base,
     endpoints,
     websocket: config.endpoints.websocket,
-    svmRpc: svmClient.connection.rpcEndpoint,
+    svmRpc: endpoints.svmRpc || '',
     evmBridge: PRECOMPILE_ADDRESSES.crossVmBridge,
   };
 }
@@ -1227,19 +1812,213 @@ export function composeNativeTransfer({ fromAddress, toAddress, amount = '0', de
 // registration messages are classical-exempt), then sign each tx with BOTH
 // the classical key and the ML-DSA-87 key via signAndBroadcastHybrid.
 
-// Canonical unified account: one eth_secp256k1 key supplies the qor1 and 0x
-// views of the same 20-byte identity plus its deterministic ML-DSA-87 keypair.
-// SVM uses the SDK's separate Ed25519 derivation. Cached because derivation is
-// CPU-heavy.
-const unifiedAccountCache = new Map<string, any>();
+// Derivation is CPU-heavy. Include scheme and index in the cache key because
+// the same phrase intentionally produces different AEGIS and QoreX identities.
+const walletAccountCache = new Map<string, any>();
 
-async function getUnifiedAccount(mnemonic) {
-  let account = unifiedAccountCache.get(mnemonic);
-  if (!account) {
-    account = await deriveUnifiedAccount(mnemonic);
-    unifiedAccountCache.set(mnemonic, account);
+async function getWalletAccount(source: any) {
+  const { mnemonic, derivationType, accountIndex } = walletDerivationOptions(source);
+  if (!mnemonic.trim()) throw new Error('Create or import a wallet first.');
+  const cacheKey = `${derivationType}.${accountIndex}.${mnemonic}`;
+  let account = walletAccountCache.get(cacheKey);
+  if (account) return account;
+
+  if (derivationType === 'native118') {
+    const [native, evm, svm] = await Promise.all([
+      deriveNativeAccount(mnemonic, { accountIndex }),
+      deriveEvmAccount(mnemonic, { accountIndex }),
+      deriveSvmAccount(mnemonic, { accountIndex }),
+    ]);
+    // Ecosystem-standard, address-bound PQC recovery used by current
+    // QoreChain tooling: SHAKE-256("qorechain:pqc:v1|address|mnemonic").
+    const pqcSeed = shake256(utf8ToBytes(`qorechain:pqc:v1|${native.address}|${mnemonic}`), { dkLen: 32 });
+    account = {
+      derivationType,
+      accountIndex,
+      cosmos: native.address,
+      evm: evm.address,
+      svm: svm.address,
+      privateKey: native.privateKey,
+      publicKey: native.publicKey,
+      pqc: generatePqcKeypair(pqcSeed),
+    };
+  } else {
+    account = await deriveUnifiedAccount(mnemonic, accountIndex);
+    account = { ...account, derivationType, accountIndex };
   }
+  walletAccountCache.set(cacheKey, account);
   return account;
+}
+
+const stakingRestBase = (networkKey = defaultNetworkKey) =>
+  getNetworkConfig(networkKey).endpoints.rest.replace(/\/$/, '');
+
+async function stakingRestJson(url: string) {
+  const response = await fetch(url);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error: any = new Error(data?.message || data?.error || 'QoreChain staking query failed.');
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function baseAmountInteger(value: unknown) {
+  const integer = String(value ?? '0').split('.')[0] || '0';
+  return /^-?\d+$/.test(integer) ? integer : '0';
+}
+
+function qorFromBaseAmount(value: unknown) {
+  return fromBase(baseAmountInteger(value), { exponent: 6 });
+}
+
+function addBaseAmounts(values: unknown[]) {
+  return values.reduce((sum: bigint, value) => sum + BigInt(baseAmountInteger(value)), 0n);
+}
+
+/**
+ * Reads staking state exclusively from the chain. Nothing is cached as wallet
+ * metadata, so a restored wallet immediately recovers its delegations/rewards.
+ */
+export async function fetchStakingOverview(wallet: any, networkKey = defaultNetworkKey) {
+  const delegatorAddress = String(wallet?.accounts?.native?.address || '');
+  if (!delegatorAddress) throw new Error('Create or import a wallet first.');
+  const rest = stakingRestBase(networkKey);
+
+  const validators: any[] = [];
+  let nextKey = '';
+  // The chain currently has a small validator set, but follow pagination so a
+  // growing set never silently disappears from the wallet.
+  for (let page = 0; page < 10; page += 1) {
+    const pageKey = nextKey ? `&pagination.key=${encodeURIComponent(nextKey)}` : '';
+    const data = await stakingRestJson(`${rest}/cosmos/staking/v1beta1/validators?status=BOND_STATUS_BONDED&pagination.limit=200${pageKey}`);
+    validators.push(...(Array.isArray(data?.validators) ? data.validators : []));
+    nextKey = String(data?.pagination?.next_key || '');
+    if (!nextKey) break;
+  }
+
+  const encodedAddress = encodeURIComponent(delegatorAddress);
+  const [delegationData, rewardData, unbondingData] = await Promise.all([
+    stakingRestJson(`${rest}/cosmos/staking/v1beta1/delegations/${encodedAddress}?pagination.limit=200`),
+    stakingRestJson(`${rest}/cosmos/distribution/v1beta1/delegators/${encodedAddress}/rewards`),
+    stakingRestJson(`${rest}/cosmos/staking/v1beta1/delegators/${encodedAddress}/unbonding_delegations?pagination.limit=200`),
+  ]);
+
+  const normalizedValidators = validators
+    .filter((validator) => !validator?.jailed)
+    .map((validator) => {
+      const address = String(validator.operator_address || '');
+      const moniker = String(validator?.description?.moniker || '').trim();
+      return {
+        address,
+        name: moniker || shortAddress(address, 10, 8),
+        avatarLabel: moniker ? moniker.slice(0, 1).toUpperCase() : address.slice(0, 4).toUpperCase(),
+        commissionRate: Number.parseFloat(String(validator?.commission?.commission_rates?.rate || '0')) || 0,
+        maxCommissionRate: Number.parseFloat(String(validator?.commission?.commission_rates?.max_rate || '0')) || 0,
+        maxCommissionChangeRate: Number.parseFloat(String(validator?.commission?.commission_rates?.max_change_rate || '0')) || 0,
+        votingPower: qorFromBaseAmount(validator.tokens),
+        website: String(validator?.description?.website || ''),
+        identity: String(validator?.description?.identity || ''),
+        details: String(validator?.description?.details || ''),
+        minSelfDelegation: qorFromBaseAmount(validator.min_self_delegation || '0'),
+        consensusPubkey: String(validator?.consensus_pubkey?.key || ''),
+        status: String(validator.status || 'BOND_STATUS_BONDED'),
+      };
+    })
+    .filter((validator) => validator.address)
+    .sort((left, right) => Number.parseFloat(right.votingPower) - Number.parseFloat(left.votingPower));
+
+  const validatorByAddress = new Map(normalizedValidators.map((validator) => [validator.address, validator]));
+  const rewardByValidator = new Map(
+    (Array.isArray(rewardData?.rewards) ? rewardData.rewards : []).map((entry) => {
+      const reward = (entry?.reward || []).find((coin) => coin?.denom === 'uqor');
+      return [String(entry?.validator_address || ''), qorFromBaseAmount(reward?.amount || '0')];
+    }),
+  );
+
+  const delegations = (Array.isArray(delegationData?.delegation_responses) ? delegationData.delegation_responses : [])
+    .filter((entry) => entry?.balance?.denom === 'uqor')
+    .map((entry) => {
+      const validatorAddress = String(entry?.delegation?.validator_address || '');
+      const validator = validatorByAddress.get(validatorAddress);
+      return {
+        validatorAddress,
+        validatorName: validator?.name || shortAddress(validatorAddress, 10, 8),
+        avatarLabel: validator?.avatarLabel || validatorAddress.slice(0, 4).toUpperCase(),
+        amount: qorFromBaseAmount(entry?.balance?.amount),
+        reward: rewardByValidator.get(validatorAddress) || '0',
+        commissionRate: validator?.commissionRate || 0,
+      };
+    })
+    .filter((entry) => entry.validatorAddress && Number.parseFloat(entry.amount) > 0);
+
+  const unbondings = (Array.isArray(unbondingData?.unbonding_responses) ? unbondingData.unbonding_responses : [])
+    .flatMap((response) => (response?.entries || []).map((entry) => ({
+      validatorAddress: String(response?.validator_address || ''),
+      amount: qorFromBaseAmount(entry?.balance || entry?.initial_balance),
+      completionTime: String(entry?.completion_time || ''),
+    })));
+
+  const totalRewardCoin = (rewardData?.total || []).find((coin) => coin?.denom === 'uqor');
+  const totalStakedBase = addBaseAmounts(
+    (delegationData?.delegation_responses || [])
+      .filter((entry) => entry?.balance?.denom === 'uqor')
+      .map((entry) => entry?.balance?.amount),
+  );
+  const totalUnbondingBase = addBaseAmounts(unbondings.map((entry) => toBase(entry.amount, { exponent: 6 })));
+
+  return {
+    networkKey: getNetworkConfig(networkKey).key,
+    delegatorAddress,
+    validators: normalizedValidators,
+    delegations,
+    unbondings,
+    rewardValidatorAddresses: [...rewardByValidator.keys()].filter(Boolean),
+    totalStaked: fromBase(totalStakedBase.toString(), { exponent: 6 }),
+    totalRewards: qorFromBaseAmount(totalRewardCoin?.amount || '0'),
+    totalUnbonding: fromBase(totalUnbondingBase.toString(), { exponent: 6 }),
+  };
+}
+
+/**
+ * Fetches the slower per-validator metrics only when someone opens the details
+ * sheet. Keeping these out of the validator-list request avoids two extra
+ * network calls for every validator on every staking-screen refresh.
+ */
+export async function fetchValidatorMetrics(validator: any, networkKey = defaultNetworkKey) {
+  const operatorAddress = String(validator?.address || '').trim();
+  if (!operatorAddress) throw new Error('Validator address is required.');
+
+  const rest = stakingRestBase(networkKey);
+  const ownerAddress = hexToBech32(bech32ToHex(operatorAddress), 'qor');
+  const consensusPubkey = String(validator?.consensusPubkey || '');
+  const consensusAddress = consensusPubkey
+    ? bytesToBech32(sha256(decodeBase64(consensusPubkey)).slice(0, 20), 'qorvalcons')
+    : '';
+
+  const [selfDelegationResult, signingInfoResult] = await Promise.allSettled([
+    stakingRestJson(
+      `${rest}/cosmos/staking/v1beta1/validators/${encodeURIComponent(operatorAddress)}/delegations/${encodeURIComponent(ownerAddress)}`,
+    ),
+    consensusAddress
+      ? stakingRestJson(`${rest}/cosmos/slashing/v1beta1/signing_infos/${encodeURIComponent(consensusAddress)}`)
+      : Promise.reject(new Error('Validator consensus key is unavailable.')),
+  ]);
+
+  const selfDelegation = selfDelegationResult.status === 'fulfilled'
+    ? qorFromBaseAmount(selfDelegationResult.value?.delegation_response?.balance?.amount || '0')
+    : null;
+  const signingInfo = signingInfoResult.status === 'fulfilled'
+    ? signingInfoResult.value?.val_signing_info
+    : null;
+
+  return {
+    selfDelegation,
+    missedBlocks: signingInfo ? baseAmountInteger(signingInfo.missed_blocks_counter) : null,
+    signingSinceBlock: signingInfo ? baseAmountInteger(signingInfo.start_height) : null,
+    tombstoned: signingInfo ? Boolean(signingInfo.tombstoned) : null,
+  };
 }
 
 const bytesFromHex = (hex) => {
@@ -1248,6 +2027,14 @@ const bytesFromHex = (hex) => {
   for (let i = 0; i < out.length; i += 1) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   return out;
 };
+
+const accountPrivateKeyBytes = (account) => (
+  account.privateKey instanceof Uint8Array ? account.privateKey : bytesFromHex(account.privateKey)
+);
+
+const accountPublicKeyBytes = (account) => (
+  account.publicKey instanceof Uint8Array ? account.publicKey : bytesFromHex(account.publicKey)
+);
 
 const pqcRegisteredAddresses = new Set();
 
@@ -1265,7 +2052,7 @@ async function fetchAccountMeta(config, address) {
 }
 
 // Minimal HybridBroadcaster over the standard Cosmos REST tx endpoints.
-function hybridTransport(config) {
+function hybridTransport(config, onBroadcast?: (hash: string) => Promise<void>) {
   const restBase = config.endpoints.rest.replace(/\/$/, '');
   const toBase64 = (bytes) => {
     let binary = '';
@@ -1273,12 +2060,23 @@ function hybridTransport(config) {
     return btoa(binary);
   };
   const broadcastTxSync = async (txBytes) => {
-    const response = await fetch(`${restBase}/cosmos/tx/v1beta1/txs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tx_bytes: toBase64(txBytes), mode: 'BROADCAST_MODE_SYNC' }),
-    });
-    const data = await response.json();
+    let data;
+    try {
+      const response = await fetch(`${restBase}/cosmos/tx/v1beta1/txs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx_bytes: toBase64(txBytes), mode: 'BROADCAST_MODE_SYNC' }),
+      });
+      data = await response.json();
+      if (onBroadcast && response.status >= 500) throw new Error('No broadcast acknowledgement.');
+    } catch (error) {
+      // A lost acknowledgement can still mean the signed swap landed. Its hash
+      // is deterministic, so follow the receipt without sending it a second time.
+      if (!onBroadcast) throw error;
+      const pendingHash = hexFromBytes(sha256(txBytes)).slice(2).toUpperCase();
+      await onBroadcast(pendingHash);
+      throw Object.assign(new Error('Waiting for the node to confirm the swap.'), { pendingHash });
+    }
     const txResponse = data?.tx_response;
     if (!txResponse?.txhash) throw new Error(data?.message || 'Broadcast failed.');
     if (Number(txResponse.code || 0) !== 0) {
@@ -1290,6 +2088,7 @@ function hybridTransport(config) {
     broadcastTxSync,
     broadcastTx: async (txBytes, timeoutMs = 45000, pollIntervalMs = 1500) => {
       const hash = await broadcastTxSync(txBytes);
+      await onBroadcast?.(hash);
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
@@ -1309,7 +2108,8 @@ function hybridTransport(config) {
           }
         } catch {}
       }
-      throw new Error(`Transaction ${hash} was not confirmed within ${Math.round(timeoutMs / 1000)}s.`);
+      const error = new Error(`Transaction ${hash} was not confirmed within ${Math.round(timeoutMs / 1000)}s.`);
+      throw onBroadcast ? Object.assign(error, { pendingHash: hash }) : error;
     },
   };
 }
@@ -1325,10 +2125,107 @@ function hybridTransport(config) {
  * registered before the first hybrid tx (the registration message itself is
  * classical-exempt, so it bootstraps without a PQC signature).
  */
-async function submitHybridMessages({ mnemonic, messages, memo = 'Aegis AI Wallet', networkKey = defaultNetworkKey, gasFloor = 700000, registryTypes = [] }) {
+// NOTE: `memo` defaults to EMPTY on purpose. A memo is the user's data — on
+// exchange deposits it routes the funds — so the wallet must never invent one
+// or substitute its own label. Internal operations that want a descriptive
+// memo pass it explicitly.
+/**
+ * One-time PQC key registration, shared by every broadcast path — app-
+ * initiated (Send, Swap, Contract call) AND dapp-initiated (signDirect via
+ * the in-app browser's injected Keplr-compatible provider).
+ *
+ * Returns the sequence the NEXT transaction must use, but ONLY when this call
+ * just performed a live registration — undefined means nothing was broadcast
+ * and any sequence the caller already holds is still fresh. A caller that
+ * captured its sequence BEFORE this resolves (e.g. a dapp's CosmJS client,
+ * which fetches sequence before calling into the wallet) must overwrite that
+ * stale value with the returned one, or its own broadcast will fail with a
+ * sequence mismatch — the registration tx that just ran consumed the slot it
+ * was holding.
+ */
+async function detectPqcRegistered(config, account) {
+  const pqcKey = `${config.key}.${account.cosmos}`;
+  if (!pqcRegisteredAddresses.has(pqcKey) && await isPqcRegistered(config.key, account.cosmos)) {
+    pqcRegisteredAddresses.add(pqcKey);
+  }
+  // A wallet restored on a new device has no local flag but may already be
+  // registered on-chain. Hybrid signatures are mandatory, so ANY successful
+  // past tx from this address proves the key is registered — one free history
+  // read instead of a duplicate registration that burns its fee as Failed(7).
+  if (!pqcRegisteredAddresses.has(pqcKey)) {
+    try {
+      const restBase = config.endpoints.rest.replace(/\/$/, '');
+      const filter = encodeURIComponent(`message.sender='${account.cosmos}'`);
+      let data: any = null;
+      // Cosmos SDK 0.50+ expects `query`; older REST edges still want `events`.
+      for (const param of ['query', 'events']) {
+        const response = await fetch(`${restBase}/cosmos/tx/v1beta1/txs?${param}=${filter}&pagination.limit=10`);
+        if (response.ok) { data = await response.json(); break; }
+      }
+      if ((data?.tx_responses || []).some((tx) => Number(tx.code || 0) === 0)) {
+        pqcRegisteredAddresses.add(pqcKey);
+        markPqcRegistered(config.key, account.cosmos).catch(() => {});
+      }
+    } catch {}
+  }
+  return pqcRegisteredAddresses.has(pqcKey);
+}
+
+export async function transactionFeeReserve(walletSource, networkKey = defaultNetworkKey, gasFloor = 700000) {
   const config = getNetworkConfig(networkKey);
-  const unified = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount(walletSource);
+  const gasPrice = Number.parseFloat(config.minGasPrice) || 0.1;
+  const txFee = BigInt(Math.max(100000, Math.ceil(gasFloor * gasPrice)));
+  const registrationFee = await detectPqcRegistered(config, account) ? 0n : 100000n;
+  return fromBase((txFee + registrationFee).toString(), { exponent: 6 });
+}
+
+async function ensurePqcRegistered(config, account) {
+  if (await detectPqcRegistered(config, account)) return undefined;
+  const pqcKey = `${config.key}.${account.cosmos}`;
+
+  const registry = qorechainRegistry();
   const transport = hybridTransport(config);
+  const gasPrice = Number.parseFloat(config.minGasPrice) || 0.1;
+  const fee = { amount: [{ denom: 'uqor', amount: String(Math.max(100000, Math.ceil(700000 * gasPrice))) }], gas: '700000' };
+  const registerMsg = buildRegisterPqcKeyMsg(account.cosmos, {
+    pqcKeypair: account.pqc,
+    ecdsaPubkey: accountPublicKeyBytes(account),
+    keyType: 'hybrid',
+  });
+  const meta = await fetchAccountMeta(config, account.cosmos);
+  try {
+    const result = account.derivationType === 'native118'
+      ? await (await createClient({ network: config.preset, endpoints: sdkEndpointOverrides(config.key) })
+        .connectTx(await directSignerFromPrivateKey(accountPrivateKeyBytes(account), 'qor')))
+        .signAndBroadcast([registerMsg], fee, 'Register quantum key')
+      : await new EthNativeSigner(account, { registry, signMode: 'classical' }).signAndBroadcast(transport, {
+        chainId: config.chainId,
+        messages: [registerMsg],
+        fee,
+        accountNumber: meta.accountNumber,
+        sequence: meta.sequence,
+        memo: 'Register quantum key',
+      });
+    // Delivered code 0 = registered now; a duplicate attempt is delivered
+    // with a non-zero code whose log says the key already exists — both
+    // mean this address is registered on this chain.
+    if (Number(result.code || 0) !== 0 && !/already registered|already exists|duplicate|key exists|pqc key/i.test(String(result.rawLog || ''))) {
+      throw new Error(result.rawLog || `PQC registration failed (code ${result.code}).`);
+    }
+  } catch (caught: any) {
+    const message = String(caught?.message || caught || '');
+    if (!/already registered|already exists|duplicate|key exists|pqc key/i.test(message)) throw caught;
+  }
+  pqcRegisteredAddresses.add(pqcKey);
+  markPqcRegistered(config.key, account.cosmos).catch(() => {});
+  return meta.sequence + 1n;
+}
+
+async function submitHybridMessages({ mnemonic, derivationType = 'unified', accountIndex = 0, messages, memo = '', networkKey = defaultNetworkKey, gasFloor = 700000, registryTypes = [], onBroadcast = undefined as ((hash: string) => Promise<void>) | undefined }) {
+  const config = getNetworkConfig(networkKey);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
+  const transport = hybridTransport(config, onBroadcast);
   const registry = qorechainRegistry();
   for (const [typeUrl, type] of registryTypes) registry.register(typeUrl, type);
   const gasPrice = Number.parseFloat(config.minGasPrice) || 0.1;
@@ -1339,89 +2236,131 @@ async function submitHybridMessages({ mnemonic, messages, memo = 'Aegis AI Walle
     gas: String(gas),
   });
 
-  // One-time PQC key registration (classical-exempt bootstrap). We broadcast
-  // MsgRegisterPQCKeyV2 signed classically; if the key is already registered the
-  // chain rejects it, which we treat as done. Registration is per address PER
-  // CHAIN; the flag is persisted because a duplicate attempt is included
-  // on-chain as a failed tx and still burns its fee (~0.1 QOR) — without
-  // persistence every app launch would waste that on its first transaction.
-  const pqcKey = `${config.key}.${unified.cosmos}`;
-  if (!pqcRegisteredAddresses.has(pqcKey) && await isPqcRegistered(config.key, unified.cosmos)) {
-    pqcRegisteredAddresses.add(pqcKey);
-  }
-  // A wallet restored on a new device has no local flag but may already be
-  // registered on-chain. Hybrid signatures are mandatory, so ANY successful
-  // past tx from this address proves the key is registered — one free history
-  // read instead of a duplicate registration that burns its fee as Failed(7).
-  if (!pqcRegisteredAddresses.has(pqcKey)) {
-    try {
-      const restBase = config.endpoints.rest.replace(/\/$/, '');
-      const filter = encodeURIComponent(`message.sender='${unified.cosmos}'`);
-      let data: any = null;
-      // Cosmos SDK 0.50+ expects `query`; older REST edges still want `events`.
-      for (const param of ['query', 'events']) {
-        const response = await fetch(`${restBase}/cosmos/tx/v1beta1/txs?${param}=${filter}&pagination.limit=10`);
-        if (response.ok) { data = await response.json(); break; }
-      }
-      if ((data?.tx_responses || []).some((tx) => Number(tx.code || 0) === 0)) {
-        pqcRegisteredAddresses.add(pqcKey);
-        markPqcRegistered(config.key, unified.cosmos).catch(() => {});
-      }
-    } catch {}
-  }
-  if (!pqcRegisteredAddresses.has(pqcKey)) {
-    try {
-      const registerMsg = buildRegisterPqcKeyMsg(unified.cosmos, {
-        pqcKeypair: unified.pqc,
-        ecdsaPubkey: bytesFromHex(unified.publicKey),
-        keyType: 'hybrid',
-      });
-      const classicalSigner = new EthNativeSigner(unified, { registry, signMode: 'classical' });
-      const meta = await fetchAccountMeta(config, unified.cosmos);
-      const result = await classicalSigner.signAndBroadcast(transport, {
-        chainId: config.chainId,
-        messages: [registerMsg],
-        fee: feeFor(),
-        accountNumber: meta.accountNumber,
-        sequence: meta.sequence,
-        memo: 'Register quantum key',
-      });
-      // Delivered code 0 = registered now; a duplicate attempt is delivered
-      // with a non-zero code whose log says the key already exists — both
-      // mean this address is registered on this chain.
-      if (Number(result.code || 0) === 0 || /already registered|already exists|duplicate|key exists|pqc key/i.test(String(result.rawLog || ''))) {
-        pqcRegisteredAddresses.add(pqcKey);
-        markPqcRegistered(config.key, unified.cosmos).catch(() => {});
-      }
-    } catch (caught: any) {
-      const message = String(caught?.message || caught || '');
-      if (/already registered|already exists|duplicate|key exists|pqc key/i.test(message)) {
-        pqcRegisteredAddresses.add(pqcKey);
-        markPqcRegistered(config.key, unified.cosmos).catch(() => {});
-      } else {
-        throw caught;
-      }
-    }
-  }
+  await ensurePqcRegistered(config, account);
 
   // Sign + broadcast the actual messages with the hybrid (ML-DSA-87) signature.
-  const signer = new EthNativeSigner(unified, { registry, signMode: 'hybrid' });
-  const { accountNumber, sequence } = await fetchAccountMeta(config, unified.cosmos);
-  const result = await signer.signAndBroadcast(transport, {
-    chainId: config.chainId,
-    messages,
-    fee: feeFor(),
-    accountNumber,
-    sequence,
-    memo,
-  });
+  const { accountNumber, sequence } = await fetchAccountMeta(config, account.cosmos);
+  const result = account.derivationType === 'native118'
+    ? await signAndBroadcastHybrid({
+      transport,
+      rest: config.endpoints.rest,
+      registry,
+      signer: await directSignerFromPrivateKey(accountPrivateKeyBytes(account), 'qor'),
+      pqcKeypair: account.pqc,
+      messages,
+      fee: feeFor(),
+      chainId: config.chainId,
+      accountNumber,
+      sequence,
+      memo,
+    })
+    : await new EthNativeSigner(account, { registry, signMode: 'hybrid', rest: config.endpoints.rest }).signAndBroadcast(transport, {
+      chainId: config.chainId,
+      messages,
+      fee: feeFor(),
+      accountNumber,
+      sequence,
+      memo,
+    });
   if (Number(result.code || 0) !== 0) {
-    throw new Error(result.rawLog || `Transaction failed (code ${result.code}).`);
+    throw Object.assign(new Error(result.rawLog || 'On-chain transaction failed.'), { txHash: result.transactionHash, errorCode: result.code });
   }
   return result;
 }
 
-export async function submitNativeTransfer({ mnemonic, toAddress, amount = '0', denom = 'uqor', decimals = 6, memo = 'Aegis AI Wallet', networkKey = defaultNetworkKey }) {
+export type StakingTransactionAction = 'delegate' | 'undelegate' | 'redelegate' | 'claim' | 'restake';
+
+export async function submitStakingTransaction({
+  wallet,
+  action,
+  validatorAddress,
+  destinationValidatorAddress = '',
+  validatorAddresses = [],
+  amount = '0',
+  networkKey = defaultNetworkKey,
+}: {
+  wallet: any;
+  action: StakingTransactionAction;
+  validatorAddress?: string;
+  destinationValidatorAddress?: string;
+  validatorAddresses?: string[];
+  amount?: string;
+  networkKey?: string;
+}) {
+  const source = walletDerivationOptions(wallet);
+  if (!source.mnemonic.trim()) throw new Error('Create or import a wallet first.');
+  const account = await getWalletAccount(source);
+  const config = getNetworkConfig(networkKey);
+  const coin = { denom: 'uqor', amount: parseUnits(normalizeAmount(amount), 6).toString() };
+  let messages: any[] = [];
+
+  if (action === 'delegate') {
+    if (!validatorAddress) throw new Error('Select a validator.');
+    messages = [qoreMsg.staking.delegate({
+      delegatorAddress: account.cosmos,
+      validatorAddress,
+      amount: coin,
+    })];
+  } else if (action === 'undelegate') {
+    if (!validatorAddress) throw new Error('Select a delegation.');
+    messages = [qoreMsg.staking.undelegate({
+      delegatorAddress: account.cosmos,
+      validatorAddress,
+      amount: coin,
+    })];
+  } else if (action === 'redelegate') {
+    if (!validatorAddress || !destinationValidatorAddress) throw new Error('Select source and destination validators.');
+    if (validatorAddress === destinationValidatorAddress) throw new Error('Choose a different destination validator.');
+    messages = [qoreMsg.staking.redelegate({
+      delegatorAddress: account.cosmos,
+      validatorSrcAddress: validatorAddress,
+      validatorDstAddress: destinationValidatorAddress,
+      amount: coin,
+    })];
+  } else if (action === 'claim') {
+    const uniqueValidators = [...new Set((validatorAddresses.length ? validatorAddresses : [validatorAddress]).filter(Boolean))];
+    if (!uniqueValidators.length) throw new Error('There are no staking rewards to claim.');
+    messages = uniqueValidators.map((address) => qoreMsg.distribution.withdrawDelegatorReward({
+      delegatorAddress: account.cosmos,
+      validatorAddress: address,
+    }));
+  } else {
+    const uniqueValidators = [...new Set((validatorAddresses.length ? validatorAddresses : [validatorAddress]).filter(Boolean))];
+    if (!validatorAddress || !uniqueValidators.length) throw new Error('Select a validator for restaking.');
+    if (BigInt(coin.amount) <= 0n) throw new Error('There are no staking rewards to restake.');
+    messages = [
+      ...uniqueValidators.map((address) => qoreMsg.distribution.withdrawDelegatorReward({
+        delegatorAddress: account.cosmos,
+        validatorAddress: address,
+      })),
+      qoreMsg.staking.delegate({
+        delegatorAddress: account.cosmos,
+        validatorAddress,
+        amount: coin,
+      }),
+    ];
+  }
+
+  const result = await submitHybridMessages({
+    ...source,
+    messages,
+    networkKey: config.key,
+    gasFloor: action === 'claim' || action === 'restake'
+      ? Math.max(700000, 450000 + messages.length * 220000)
+      : 800000,
+  });
+  const txHash = result.transactionHash;
+  return {
+    action,
+    network: config.shortName,
+    result,
+    txHash,
+    quantumSecured: true,
+    explorerUrl: txHash ? `${config.explorerUrl.replace(/\/$/, '')}/tx/${txHash}` : '',
+  };
+}
+
+export async function submitNativeTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, toAddress, amount = '0', denom = 'uqor', decimals = 6, memo = '', networkKey = defaultNetworkKey }) {
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
 
   const config = getNetworkConfig(networkKey);
@@ -1430,7 +2369,7 @@ export async function submitNativeTransfer({ mnemonic, toAddress, amount = '0', 
     throw new Error(`${config.shortName} RPC and REST endpoints are required before broadcasting.`);
   }
 
-  const account = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
   const preview = composeNativeTransfer({
     fromAddress: account.cosmos,
     toAddress,
@@ -1443,6 +2382,8 @@ export async function submitNativeTransfer({ mnemonic, toAddress, amount = '0', 
 
   const result = await submitHybridMessages({
     mnemonic,
+    derivationType,
+    accountIndex,
     messages: [preview.message],
     memo: preview.memo,
     networkKey: config.key,
@@ -1460,9 +2401,12 @@ export async function submitNativeTransfer({ mnemonic, toAddress, amount = '0', 
   };
 }
 
-export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', networkKey = defaultNetworkKey }) {
+export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', networkKey = defaultNetworkKey, memo = '' }) {
   if (!wallet?.accounts) throw new Error('Create or import a wallet first.');
   if (!toAddress?.trim()) throw new Error('Recipient address is required.');
+  if (NATIVE_ONLY_LAUNCH && (!isNativeToken(token) || !isValidWalletAddress(toAddress))) {
+    throw new Error(NATIVE_ONLY_ERROR);
+  }
 
   // Imported ERC-20 tokens transfer on the EVM lane via the token contract.
   if (token?.erc20Address) {
@@ -1482,6 +2426,23 @@ export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', n
     };
   }
 
+  if (token?.svmMint) {
+    return {
+      kind: 'SPL token transfer',
+      broadcastEnabled: getRpcStatus(networkKey).enabled,
+      rpcStatus: getRpcStatus(networkKey),
+      message: {
+        typeUrl: 'svm.spl.transfer',
+        value: {
+          mint: token.svmMint,
+          fromAddress: wallet.accounts.svm.address,
+          toAddress: toSvmAddress(toAddress),
+          amount: decimalToBaseUnits(normalizeAmount(amount), token.decimals).toString(),
+        },
+      },
+    };
+  }
+
   // Non-QOR native tokens move via bank transfers between qor1 addresses.
   if (token?.denom !== 'uqor') {
     return composeNativeTransfer({
@@ -1490,7 +2451,7 @@ export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', n
       amount,
       denom: token.denom,
       decimals: token.decimals || 6,
-      memo: 'Aegis AI Wallet',
+      memo,
       networkKey,
     });
   }
@@ -1510,7 +2471,7 @@ export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', n
       amount,
       denom: token.denom,
       decimals: token.decimals || 6,
-      memo: 'Aegis AI Wallet',
+      memo,
       networkKey,
     });
   }
@@ -1536,6 +2497,7 @@ export function composeTokenTransfer({ wallet, token, toAddress, amount = '0', n
 }
 
 export async function submitEvmTransfer({ mnemonic, toAddress, amount = '0', networkKey = defaultNetworkKey }) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
   if (!toAddress?.trim()) throw new Error('Recipient address is required.');
 
@@ -1557,7 +2519,8 @@ export async function submitEvmTransfer({ mnemonic, toAddress, amount = '0', net
   };
 }
 
-export async function submitSvmTransfer({ mnemonic, toAddress, amount = '0', networkKey = defaultNetworkKey }) {
+export async function submitSvmTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, toAddress, amount = '0', networkKey = defaultNetworkKey, memo = '' }) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
   if (!toAddress?.trim()) throw new Error('Recipient address is required.');
 
@@ -1565,7 +2528,7 @@ export async function submitSvmTransfer({ mnemonic, toAddress, amount = '0', net
   // SVM transfers relay through the chain: a system-program transfer
   // instruction wrapped in MsgExecuteProgram, signed by the primary key.
   const { SystemProgram } = await import('@solana/web3.js');
-  const account = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
   const instruction = SystemProgram.transfer({
     fromPubkey: new PublicKey(account.svm),
     toPubkey: new PublicKey(toAddress.trim()),
@@ -1579,8 +2542,11 @@ export async function submitSvmTransfer({ mnemonic, toAddress, amount = '0', net
   });
   const result = await submitHybridMessages({
     mnemonic,
+    derivationType,
+    accountIndex,
     messages: [message],
-    memo: 'Aegis AI Wallet SVM transfer',
+    // The user's memo, verbatim — never a wallet-authored label.
+    memo,
     networkKey: config.key,
     gasFloor: 900000,
   });
@@ -1594,14 +2560,22 @@ export async function submitSvmTransfer({ mnemonic, toAddress, amount = '0', net
   };
 }
 
-export async function submitTokenTransfer({ mnemonic, token, toAddress, amount = '0', networkKey = defaultNetworkKey, memo = '' }) {
-  // Cosmos memos cap at 256 chars; EVM/SVM lanes have no memo field.
-  const cleanMemo = String(memo || '').trim().slice(0, 256) || 'Aegis AI Wallet';
+export async function submitTokenTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, token, toAddress, amount = '0', networkKey = defaultNetworkKey, memo = '' }) {
+  if (NATIVE_ONLY_LAUNCH && (!isNativeToken(token) || !isValidWalletAddress(toAddress))) {
+    throw new Error(NATIVE_ONLY_ERROR);
+  }
+  // Cosmos memos cap at 256 chars. Trim only — NEVER substitute. Exchanges
+  // route deposits by memo, so a wallet-authored fallback could misdirect
+  // funds; an empty memo must stay empty.
+  const cleanMemo = String(memo || '').trim().slice(0, 256);
   if (token?.erc20Address) {
     return submitErc20Transfer({ mnemonic, token, toAddress, amount, networkKey });
   }
+  if (token?.svmMint) {
+    return submitSvmTokenTransfer({ mnemonic, derivationType, accountIndex, token, toAddress, amount, networkKey, memo: cleanMemo });
+  }
   if (token?.denom !== 'uqor') {
-    return submitNativeTransfer({ mnemonic, toAddress: toNativeAddress(toAddress), amount, denom: token.denom, decimals: token.decimals || 6, memo: cleanMemo, networkKey });
+    return submitNativeTransfer({ mnemonic, derivationType, accountIndex, toAddress: toNativeAddress(toAddress), amount, denom: token.denom, decimals: token.decimals || 6, memo: cleanMemo, networkKey });
   }
   // Native QOR lives in the cosmos bank module — that's the balance the wallet
   // shows. Deliver via a bank transfer to the recipient's qor1 encoding; for a
@@ -1614,12 +2588,53 @@ export async function submitTokenTransfer({ mnemonic, token, toAddress, amount =
     nativeRecipient = toNativeAddress(toAddress);
   } catch {}
   if (nativeRecipient) {
-    return submitNativeTransfer({ mnemonic, toAddress: nativeRecipient, amount, denom: 'uqor', decimals: 6, memo: cleanMemo, networkKey });
+    return submitNativeTransfer({ mnemonic, derivationType, accountIndex, toAddress: nativeRecipient, amount, denom: 'uqor', decimals: 6, memo: cleanMemo, networkKey });
   }
-  return submitSvmTransfer({ mnemonic, toAddress, amount, networkKey });
+  return submitSvmTransfer({ mnemonic, derivationType, accountIndex, toAddress, amount, networkKey, memo: cleanMemo });
+}
+
+export async function submitSvmTokenTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, token, toAddress, amount = '0', networkKey = defaultNetworkKey, memo = '' }) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
+  if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
+  if (!token?.svmMint) throw new Error('This token is missing its SVM mint address.');
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
+  const mint = new PublicKey(token.svmMint);
+  const owner = new PublicKey(account.svm);
+  const recipient = new PublicKey(toSvmAddress(toAddress));
+  const source = getAssociatedTokenAddress(mint, owner);
+  const destination = getAssociatedTokenAddress(mint, recipient);
+  if (!await svmAccountInfo(networkKey, source)) throw new Error('The source token account does not exist.');
+  const instructions: TransactionInstruction[] = [];
+  if (!await svmAccountInfo(networkKey, destination)) {
+    instructions.push(createAssociatedTokenAccountInstruction({ payer: owner, owner: recipient, mint }));
+  }
+  instructions.push(createTransferTokenInstruction({
+    source,
+    destination,
+    owner,
+    amount: decimalToBaseUnits(normalizeAmount(amount), token.decimals),
+  }));
+  const result = await submitHybridMessages({
+    mnemonic,
+    derivationType,
+    accountIndex,
+    messages: instructions.map((instruction) => svmInstructionMessage(account.cosmos, instruction)),
+    memo,
+    networkKey,
+    gasFloor: 1200000,
+  });
+  const txHash = result.transactionHash;
+  return {
+    kind: 'SPL token transfer',
+    network: getNetworkConfig(networkKey).shortName,
+    txHash,
+    quantumSecured: true,
+    explorerUrl: txHash ? txExplorerUrl(getNetworkConfig(networkKey), txHash) : '',
+  };
 }
 
 export async function submitErc20Transfer({ mnemonic, token, toAddress, amount = '0', networkKey = defaultNetworkKey }) {
+  if (NATIVE_ONLY_LAUNCH) throw new Error(NATIVE_ONLY_ERROR);
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
   const evmRecipient = toEvmAddress(toAddress);
 
@@ -1640,13 +2655,15 @@ export async function submitErc20Transfer({ mnemonic, token, toAddress, amount =
     explorerUrl: txExplorerUrl(config, txHash),
   };
 }
-export function composeAmmSwap({ sender, poolId = '1', amountIn = '0', denomIn = 'uqor', denomOut = 'uusdc', minOut = '1', networkKey = defaultNetworkKey }) {
+export function composeAmmSwap({ sender, poolId = '1', amountIn = '0', inputDecimals = 6, denomIn = 'uqor', denomOut = 'uusdc', minOut = '', networkKey = defaultNetworkKey }) {
   if (!sender) throw new Error('Create or import a wallet first.');
 
+  if (networkKey !== 'testnet') throw new Error('Swaps are available on Diana testnet only.');
+  if (!/^[1-9]\d*$/.test(minOut)) throw new Error('Refresh the swap quote.');
   const message = amm.swapExactIn({
     sender,
     poolId: String(poolId || '1'),
-    tokenIn: { denom: denomIn, amount: toBase(String(amountIn || '0')) },
+    tokenIn: { denom: denomIn, amount: decimalToBaseUnits(amountIn, inputDecimals).toString() },
     denomOut,
     minOut: String(minOut || '1'),
   });
@@ -1663,27 +2680,48 @@ export function composeAmmSwap({ sender, poolId = '1', amountIn = '0', denomIn =
 
 /**
  * The AEGIS wallet fee on a swap: `feeBps` of the input amount, paid to the
- * treasury. Returns decimal strings (6 dp). Zero/invalid config → no fee.
+ * treasury. Returns decimal strings at the input token precision. Zero/invalid config → no fee.
  */
-export function computeSwapFee(amount, feeBps = 0, treasuryAddress = '') {
-  const numeric = Number.parseFloat(String(amount || '0'));
-  const bps = Number(feeBps) || 0;
-  if (!Number.isFinite(numeric) || numeric <= 0 || bps <= 0 || !/^qor1/i.test(String(treasuryAddress || ''))) {
-    return { feeAmount: '0', netAmount: String(amount || '0'), applied: false };
-  }
-  const feeBase = Math.floor(numeric * 1e6 * bps / 10000);
-  const netBase = Math.round(numeric * 1e6) - feeBase;
-  if (feeBase <= 0 || netBase <= 0) {
-    return { feeAmount: '0', netAmount: String(amount || '0'), applied: false };
-  }
+export function computeSwapFee(amount, feeBps = 0, treasuryAddress = '', decimals = 6) {
+  const bps = Math.trunc(Number(feeBps) || 0);
+  if (bps <= 0) return { feeAmount: '0', netAmount: String(amount || '0'), applied: false, configError: false };
+  if (bps >= 10000 || !isValidBech32(String(treasuryAddress || ''), 'qor')) return { feeAmount: '0', netAmount: String(amount || '0'), applied: false, configError: true };
+  const grossBase = decimalToBaseUnits(normalizeAmount(amount), decimals);
+  const feeBase = grossBase * BigInt(bps) / 10000n;
+  const netBase = grossBase - feeBase;
+  if (feeBase <= 0n || netBase <= 0n) return { feeAmount: '0', netAmount: String(amount || '0'), applied: false, configError: false };
   return {
-    feeAmount: (feeBase / 1e6).toFixed(6).replace(/0+$/, '').replace(/\.$/, ''),
-    netAmount: (netBase / 1e6).toFixed(6).replace(/0+$/, '').replace(/\.$/, ''),
+    feeAmount: fromBase(feeBase.toString(), { exponent: decimals }),
+    netAmount: fromBase(netBase.toString(), { exponent: decimals }),
     applied: true,
+    configError: false,
   };
 }
 
-export async function submitAmmSwap({ mnemonic, amountIn = '0', denomIn = 'uqor', denomOut = 'uusdc', minOut = '1', poolId = '1', networkKey = defaultNetworkKey, feeBps = 0, treasuryAddress = '' }) {
+export function grossUpSwapInput(netAmount, feeBps = 0, treasuryAddress = '', decimals = 6) {
+  const bps = Math.trunc(Number(feeBps) || 0);
+  if (bps <= 0) return String(netAmount || '0');
+  if (bps >= 10000 || !isValidBech32(String(treasuryAddress || ''), 'qor')) throw new Error('Swap fee configuration is unavailable.');
+  const netBase = decimalToBaseUnits(normalizeAmount(netAmount), decimals);
+  const denominator = BigInt(10000 - bps);
+  // The wallet fee rounds down. Find the smallest gross amount that nets the quoted input.
+  const gross = netBase > 0n ? (netBase - 1n) * 10000n / denominator + 1n : 0n;
+  return fromBase(gross.toString(), { exponent: decimals });
+}
+
+export async function fetchSwapReceipt(networkKey: string, hash: string) {
+  const config = getNetworkConfig(networkKey);
+  const data = await fetchJsonWithTimeout(config.endpoints.rest + '/cosmos/tx/v1beta1/txs/' + encodeURIComponent(hash));
+  const tx = data?.tx_response;
+  if (!tx || tx.txhash?.toUpperCase() !== hash.toUpperCase() || Number(tx.height) <= 0 || tx.code == null) return null;
+  return { status: Number(tx.code) === 0 ? 'Success' : 'Failed', timestamp: tx.timestamp, height: tx.height,
+    errorCode: Number(tx.code) || '', errorText: tx.raw_log };
+}
+
+export async function submitAmmSwap({ mnemonic, derivationType = 'unified', accountIndex = 0, amountIn = '0', inputDecimals = 6, denomIn = 'uqor', denomOut = 'uusdc', minOut = '', poolId = '1', networkKey = defaultNetworkKey, feeBps = 0, treasuryAddress = '', onBroadcast = undefined as ((hash: string) => Promise<void>) | undefined }) {
+  const policy = await requireTestnetSwaps(networkKey);
+  if (policy.swapFeeBps !== feeBps || policy.treasuryAddress !== treasuryAddress) throw new Error('Fees changed. Review the swap again.');
+  if (!/^[1-9]\d*$/.test(minOut)) throw new Error('Refresh the swap quote.');
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
 
   const config = getNetworkConfig(networkKey);
@@ -1692,14 +2730,16 @@ export async function submitAmmSwap({ mnemonic, amountIn = '0', denomIn = 'uqor'
     throw new Error(`${config.shortName} RPC and REST endpoints are required before broadcasting.`);
   }
 
-  const account = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
   // Wallet fee is deducted from the input and paid to the treasury inside the
   // SAME transaction as the swap — atomic: either both land or neither does.
-  const { feeAmount, netAmount, applied } = computeSwapFee(amountIn, feeBps, treasuryAddress);
+  const { feeAmount, netAmount, applied, configError } = computeSwapFee(amountIn, feeBps, treasuryAddress, inputDecimals);
+  if (configError) throw new Error('Swap fee configuration is unavailable.');
   const preview = composeAmmSwap({
     sender: account.cosmos,
     poolId,
     amountIn: netAmount,
+    inputDecimals,
     denomIn,
     denomOut,
     minOut,
@@ -1711,17 +2751,20 @@ export async function submitAmmSwap({ mnemonic, amountIn = '0', denomIn = 'uqor'
     messages.push(bank.send({
       fromAddress: account.cosmos,
       toAddress: toNativeAddress(treasuryAddress),
-      amount: [{ denom: denomIn, amount: toBase(feeAmount) }],
+      amount: [{ denom: denomIn, amount: decimalToBaseUnits(feeAmount, inputDecimals).toString() }],
     }));
   }
   messages.push(preview.message);
 
   const result = await submitHybridMessages({
     mnemonic,
+    derivationType,
+    accountIndex,
     messages,
-    memo: 'Aegis AI Wallet swap',
+    memo: '',
     networkKey: config.key,
     gasFloor: 900000,
+    onBroadcast,
   });
   const txHash = result.transactionHash;
 
@@ -1853,7 +2896,7 @@ export function composeBridgeWithdraw({ sender, destinationChain = 'ethereum', d
   };
 }
 
-export async function submitBridgeTransfer({ mnemonic, amount = '0', asset = 'uqor', destinationChain = 'ethereum', destinationAddress = '', networkKey = defaultNetworkKey, routeStatus }: any = {}) {
+export async function submitBridgeTransfer({ mnemonic, derivationType = 'unified', accountIndex = 0, amount = '0', asset = 'uqor', destinationChain = 'ethereum', destinationAddress = '', networkKey = defaultNetworkKey, routeStatus }: any = {}) {
   if (!mnemonic?.trim()) throw new Error('Create or import a wallet first.');
 
   const config = getNetworkConfig(networkKey);
@@ -1867,7 +2910,7 @@ export async function submitBridgeTransfer({ mnemonic, amount = '0', asset = 'uq
     throw new Error(route.detail || 'Transfers to this network are coming soon.');
   }
 
-  const account = await getUnifiedAccount(mnemonic);
+  const account = await getWalletAccount({ mnemonic, derivationType, accountIndex });
   const chain = route.chain || {};
   const isIbc = route.mode === 'ibc';
   const preview = isIbc
@@ -1878,7 +2921,7 @@ export async function submitBridgeTransfer({ mnemonic, amount = '0', asset = 'uq
         sourcePort: chain.ibcPortId || 'transfer',
         denom: asset,
         amount,
-        memo: 'Aegis AI Wallet IBC transfer',
+        memo: '',
       })
     : composeBridgeWithdraw({
         sender: account.cosmos,
@@ -1891,8 +2934,10 @@ export async function submitBridgeTransfer({ mnemonic, amount = '0', asset = 'uq
 
   const result = await submitHybridMessages({
     mnemonic,
+    derivationType,
+    accountIndex,
     messages: [preview.message],
-    memo: isIbc ? 'Aegis AI Wallet IBC transfer' : 'Aegis AI Wallet bridge withdrawal',
+    memo: '',
     networkKey: config.key,
     gasFloor: isIbc ? 650000 : 850000,
   });

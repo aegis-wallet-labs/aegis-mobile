@@ -9,68 +9,32 @@ import { formatUsdDisplay } from '../format';
 import { useWalletAssets } from '../hooks';
 import { useI18n } from '../i18n';
 import { useNav } from '../nav';
+import { proposalRequestMismatch } from '../proposalReview';
 import {
   composeTokenTransfer,
   computeSwapFee,
+  fromBase,
 
   fetchWalletAssets,
+  fetchQorTransferBalance,
   fetchAmmRouteStatus,
+  fetchSwapAssets,
   fetchQorChange24h,
   maxSendableQor,
   nativeTransferFeeReserve,
+  isValidWalletAddress,
   shortAddress,
-  submitAmmSwap,
   submitTokenTransfer,
 } from '../qoreWallet';
 import { useRemoteConfig } from '../remoteConfig';
 import { useTheme } from '../ThemeContext';
 import { fonts, spacing } from '../theme';
 import { AmountText, Button, Card, dismissKeyboardAndWait, Eyebrow, IconBtn, KeyValue, LoadingDots, Notice, Pill, Sheet, useFocusGlow, usePullRefresh } from '../ui';
+import { ApprovedSwapScreen } from './ApprovedSwapScreen';
 import { SendReviewScreen } from './AssetsScreens';
 import { AuthGateModal } from './AuthScreens';
 import { ContactsScreen } from './ContactsScreens';
 import { WalletManagerScreen } from './WalletsScreens';
-
-const proposalDenoms: Record<string, string> = { QOR: 'uqor', QUSDT: 'qusdt', USDT: 'qusdt' };
-
-function sameToken(expected: string, proposal: any) {
-  const value = String(expected || '').trim().toLowerCase();
-  const candidates = [proposal?.asset, proposal?.denom, proposal?.fromToken, proposal?.denomIn]
-    .map((item) => String(item || '').trim().toLowerCase());
-  return candidates.includes(value) || candidates.includes(`u${value}`) || (value.startsWith('u') && candidates.includes(value.slice(1)));
-}
-
-function proposalRequestMismatch(candidate: any, request: string) {
-  const text = String(request || '');
-  if (candidate?.action === 'transfer') {
-    const transferMatch = text.match(/\b(?:send|transfer)\s+(?:of\s+)?(\d+(?:\.\d+)?|\.\d+)(?:\s+([a-z][a-z0-9_./-]*))?/i);
-    if (!transferMatch) return '';
-    const requested = Number(transferMatch[1]);
-    const received = Number(candidate.amount);
-    if (!Number.isFinite(received) || Math.abs(requested - received) > 0.000000001) {
-      return `The returned proposal amount (${candidate.amount || 'unknown'} ${candidate.asset || 'tokens'}) does not match your latest request (${transferMatch[1]}).`;
-    }
-    const requestedAsset = ['to', 'token', 'tokens'].includes(String(transferMatch[2] || '').toLowerCase()) ? '' : transferMatch[2] || '';
-    if (requestedAsset && !sameToken(requestedAsset, candidate)) {
-      return `The returned proposal asset (${candidate.asset || 'unknown'}) does not match the token in your latest request (${requestedAsset}).`;
-    }
-    const recipientMatch = text.match(/\b(qor1[a-z0-9]{8,}|0x[a-f0-9]{40})\b/i);
-    if (recipientMatch && String(candidate.recipient || '').toLowerCase() !== recipientMatch[1].toLowerCase()) {
-      return 'The returned proposal recipient does not match the address in your latest request.';
-    }
-    return '';
-  }
-  if (candidate?.action === 'swap') {
-    const swapMatch = text.match(/\bswap\s+(\d+(?:\.\d+)?|\.\d+)\s+([a-z][a-z0-9_./-]*)\s+(?:to|for)\s+([a-z][a-z0-9_./-]*)/i);
-    if (!swapMatch) return '';
-    if (Math.abs(Number(swapMatch[1]) - Number(candidate.amount)) > 0.000000001 ||
-        !sameToken(swapMatch[2], { asset: candidate.fromToken, denom: candidate.denomIn }) ||
-        !sameToken(swapMatch[3], { asset: candidate.toToken, denom: candidate.denomOut })) {
-      return 'The returned swap proposal does not match your latest amount or token pair.';
-    }
-  }
-  return '';
-}
 
 const greeting = {
   role: 'agent',
@@ -82,7 +46,8 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
   const { colors } = useTheme();
   const { t, langEnglishName } = useI18n();
   const nav = useNav();
-  const { swapEnabled, swapFeeBps, treasuryAddress } = useRemoteConfig();
+  const { testnetSwapEnabled, swapFeeBps, treasuryAddress } = useRemoteConfig();
+  const swapEnabled = selectedNetwork === 'testnet' && testnetSwapEnabled;
   const [assetsRefreshKey, setAssetsRefreshKey] = useState(0);
   const { tokens } = useWalletAssets(wallet, selectedNetwork, assetsRefreshKey);
   const refresh = usePullRefresh(() => setAssetsRefreshKey((key) => key + 1));
@@ -105,6 +70,8 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
   const [proposal, setProposal] = useState<any>(null);
   const [proposalError, setProposalError] = useState('');
   const [proposalBalanceIssue, setProposalBalanceIssue] = useState('');
+  const [balanceStatus, setBalanceStatus] = useState<'checking' | 'ready' | 'unavailable'>('checking');
+  const [balanceAttempt, setBalanceAttempt] = useState(0);
   const [swapAuthOpen, setSwapAuthOpen] = useState(false);
   const [transferAuthOpen, setTransferAuthOpen] = useState(false);
   const [swapBusy, setSwapBusy] = useState(false);
@@ -215,16 +182,21 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
     }
   };
 
-  const validateTransferProposalBalance = async (candidate: any) => {
-    if (!candidate || candidate.action === 'swap') return '';
+  const checkTransferBalance = async (candidate: any) => {
+    const assetName = String(candidate.asset || 'QOR');
+    const denom = String(candidate.denom || assetName);
+    const freshTokens = /^(qor|uqor)$/i.test(denom)
+      ? [await fetchQorTransferBalance(wallet, selectedNetwork)]
+      : await fetchWalletAssets(wallet, selectedNetwork, false);
+    const asset = freshTokens.find((token: any) =>
+      token.denom === denom || String(token.symbol || '').toUpperCase() === assetName.toUpperCase(),
+    );
+    return { asset, issue: transferBalanceIssue(candidate, assetName, asset, freshTokens) };
+  };
+
+  const transferBalanceIssue = (candidate: any, assetName: string, asset: any, freshTokens: any[]) => {
     const amount = Number.parseFloat(String(candidate.amount || '0'));
     if (!Number.isFinite(amount) || amount <= 0) return 'The transfer amount is not valid.';
-    const assetName = String(candidate.asset || 'QOR');
-    const freshTokens = await fetchWalletAssets(wallet, selectedNetwork);
-    const asset = freshTokens.find((token: any) =>
-      String(token.symbol || '').toUpperCase() === assetName.toUpperCase() ||
-      String(token.denom || '').toLowerCase() === String(candidate.denom || '').toLowerCase(),
-    );
     const balance = Number.parseFloat(String(asset?.balance || '0'));
     if (!asset || !Number.isFinite(balance) || amount > balance) {
       const available = asset?.balanceDisplay || asset?.balance || '0';
@@ -248,72 +220,68 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
     return '';
   };
 
+  useEffect(() => {
+    if (!proposal || proposal.action === 'swap') return;
+    let active = true;
+    setBalanceStatus('checking');
+    setProposalBalanceIssue('');
+    const unavailable = () => {
+      if (!active) return;
+      active = false;
+      setBalanceStatus('unavailable');
+      setProposalBalanceIssue('Could not verify your balance. Check your connection and retry.');
+    };
+    const deadline = setTimeout(unavailable, 15_000);
+    void checkTransferBalance(proposal).then(({ issue }) => {
+      if (!active) return;
+      setProposalBalanceIssue(issue);
+      setBalanceStatus('ready');
+    }).catch(unavailable).finally(() => clearTimeout(deadline));
+    return () => {
+      active = false;
+      clearTimeout(deadline);
+    };
+  }, [proposal, selectedNetwork, wallet, balanceAttempt]);
+
+  const reviewSwapProposal = async (candidate) => {
+    if (!swapEnabled) throw new Error('Diana swaps are unavailable.');
+    const assets = await fetchSwapAssets(selectedNetwork);
+    const input = assets.find(asset => asset.denom === candidate.denomIn);
+    const output = assets.find(asset => asset.denom === candidate.denomOut);
+    if (!input || !output) throw new Error('This pair is unavailable.');
+    const fee = computeSwapFee(candidate.amount, swapFeeBps, treasuryAddress, input.decimals);
+    if (fee.configError) throw new Error('Swap fee configuration is unavailable.');
+    const route = await fetchAmmRouteStatus({
+      networkKey: selectedNetwork, denomIn: input.denom, denomOut: output.denom,
+      amountIn: fee.netAmount, inputDecimals: input.decimals, outputDecimals: output.decimals,
+    });
+    if (!route.available) throw new Error(route.detail);
+    const slippageBps = Math.round(Number(candidate.slippage ?? '0.5') * 100);
+    if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps >= 10000) throw new Error('Invalid slippage.');
+    const minOut = String(BigInt(route.quote.amount_out) * BigInt(10000 - slippageBps) / 10000n);
+    if (minOut === '0') throw new Error('Enter a larger swap amount.');
+    return { ...candidate, fromToken: input.symbol, toToken: output.symbol, swapReview: {
+      fee, feeBps: swapFeeBps, treasuryAddress, minOut, inputDecimals: input.decimals,
+      minimum: fromBase(minOut, { exponent: output.decimals }), poolId: route.poolId,
+      expected: fromBase(route.quote.amount_out, { exponent: output.decimals }), address: wallet.accounts.native.address,
+    } };
+  };
+
   const runSwapProposal = async () => {
     if (!proposal) return;
-    setProposalError('');
-    setSwapBusy(true);
-    try {
-      // The server resolves denoms against real pools; fall back to matching
-      // the wallet's token list (ticker or pasted denom), then the known map.
-      const resolveDenom = (symbolOrDenom: string) => {
-        const raw = String(symbolOrDenom || '').trim();
-        const upper = raw.toUpperCase();
-        const match = tokens.find(
-          (token: any) =>
-            String(token.symbol).toUpperCase() === upper || token.denom === raw.toLowerCase(),
-        );
-        if (match) return match.denom;
-        if (proposalDenoms[upper]) return proposalDenoms[upper];
-        // Looks like an on-chain denom (uqor, factory/qor1.../name) — let the
-        // pool lookup be the judge.
-        if (/^[a-z][a-z0-9/:._-]{2,}$/.test(raw)) return raw;
-        return null;
-      };
-      const denomIn = proposal.denomIn || resolveDenom(proposal.fromToken);
-      const denomOut = proposal.denomOut || resolveDenom(proposal.toToken);
-      if (!denomIn || !denomOut) {
-        throw new Error(
-          `${!denomIn ? proposal.fromToken : proposal.toToken} isn't in your wallet yet — import it from the Assets screen first, or paste its on-chain denom.`,
-        );
-      }
-
-      const { netAmount } = computeSwapFee(String(proposal.amount || '0'), swapFeeBps, treasuryAddress);
-      const route = await fetchAmmRouteStatus({
-        networkKey: selectedNetwork,
-        poolId: '1',
-        denomIn,
-        denomOut,
-        amountIn: netAmount,
-      });
-      if (!route.available) {
-        throw new Error(route.detail || 'This pair has no active pool yet.');
-      }
-
-      const outBase = route.quote?.amount_out ?? route.quote?.amountOut;
-      const slippageBps = Math.round((Number.parseFloat(proposal.slippage || '0.5') || 0.5) * 100);
-      let minOut = '1';
-      try {
-        if (outBase) minOut = String((BigInt(String(outBase)) * BigInt(10000 - slippageBps)) / BigInt(10000));
-      } catch {}
-
-      const result = await submitAmmSwap({
-        mnemonic: wallet.mnemonic,
-        amountIn: String(proposal.amount || '0'),
-        denomIn,
-        denomOut,
-        minOut,
-        poolId: route.poolId || '1',
-        networkKey: selectedNetwork,
-        feeBps: swapFeeBps,
-        treasuryAddress,
-      });
-      if (!finishHiddenProposal(proposal)) setSwapResult(result);
-    } catch (caught: any) {
-      const error = caught?.message || 'Swap failed.';
-      if (!finishHiddenProposal(proposal, error)) setProposalError(error);
-    } finally {
-      setSwapBusy(false);
+    const review = proposal.swapReview;
+    if (!swapEnabled || !review || review.address !== wallet.accounts.native.address) {
+      setProposalError('Review a fresh Diana swap quote.');
+      return;
     }
+    const params = { mnemonic: wallet.mnemonic, derivationType: wallet.derivationType, accountIndex: wallet.accountIndex,
+      amountIn: String(proposal.amount), denomIn: proposal.denomIn, denomOut: proposal.denomOut,
+      minOut: review.minOut, poolId: review.poolId, inputDecimals: review.inputDecimals,
+      networkKey: selectedNetwork, feeBps: review.feeBps, treasuryAddress: review.treasuryAddress };
+    closeProposal();
+    nav.push(<ApprovedSwapScreen params={params} address={review.address} inputSymbol={proposal.fromToken}
+      outputSymbol={proposal.toToken} fee={review.fee} minimum={review.minimum}
+      onSettled={(success, message) => appendProposalStatus(success ? 'Swap confirmed' : 'Swap failed', message, success ? 'success' : 'error')} />);
   };
 
   useEffect(() => {
@@ -433,19 +401,24 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
       await revealAgentReply(reply);
       if (typeof reply.creditsRemaining === 'number') setCredits(reply.creditsRemaining);
       if (reply.proposal && !reply.proposal.disabled) {
+        if (reply.proposal.action === 'transfer' && !isValidWalletAddress(reply.proposal.recipient)) {
+          appendProposalStatus('Proposal unavailable', 'Unsupported address format. Use a native qor1 address.', 'error');
+          return;
+        }
         const requestMismatch = proposalRequestMismatch(reply.proposal, clean);
         if (requestMismatch) {
           appendProposalStatus('Proposal needs correction', requestMismatch, 'error');
           return;
         }
-        const balanceIssue = await validateTransferProposalBalance(reply.proposal);
+        const reviewed = reply.proposal.action === 'swap' ? await reviewSwapProposal(reply.proposal) : reply.proposal;
         await dismissKeyboardAndWait();
         setProposalError('');
-        setProposalBalanceIssue(balanceIssue);
+        setBalanceStatus('checking');
+        setProposalBalanceIssue('');
         proposalCloseHandledRef.current = false;
         proposalHiddenRef.current = false;
         setProposalHidden(false);
-        setProposal(reply.proposal);
+        setProposal(reviewed);
       }
     } catch (caught: any) {
       setMessages((current) => [
@@ -458,24 +431,21 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
   };
 
   const runTransferProposal = async () => {
-    if (!proposal) return;
+    if (!proposal || balanceStatus !== 'ready' || proposalBalanceIssue) return;
     setProposalError('');
     setSwapBusy(true);
     try {
-      const balanceIssue = await validateTransferProposalBalance(proposal);
-      if (balanceIssue) {
-        setProposalBalanceIssue(balanceIssue);
+      const { asset: token, issue } = await checkTransferBalance(proposal);
+      if (issue) {
+        setProposalBalanceIssue(issue);
         return;
       }
       setProposalBalanceIssue('');
-      const availableTokens = await fetchWalletAssets(wallet, selectedNetwork);
-      const token = availableTokens.find((item: any) =>
-        String(item.symbol || '').toLowerCase() === String(proposal.asset || '').toLowerCase() ||
-        String(item.denom || '').toLowerCase() === String(proposal.denom || proposal.asset || '').toLowerCase(),
-      );
       if (!token) throw new Error(`The requested asset (${proposal.asset || proposal.denom || 'unknown'}) is not available in this wallet.`);
       const result = await submitTokenTransfer({
         mnemonic: wallet.mnemonic,
+        derivationType: wallet.derivationType,
+        accountIndex: wallet.accountIndex,
         token,
         toAddress: proposal.recipient,
         amount: String(proposal.amount || '0'),
@@ -648,12 +618,12 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
           <View>
             <View style={{ alignItems: 'center', marginBottom: 16, marginTop: 4 }}>
               <Text style={{ color: colors.positive, fontFamily: fonts.display, fontSize: 19 }}>
-                {proposal.action === 'swap' ? 'Swap submitted' : 'Transfer sent'}
+                {proposal.action === 'swap' ? t('Swap submitted') : t('Transfer sent')}
               </Text>
               <Text style={{ color: colors.subtle, fontSize: 13, marginTop: 6, textAlign: 'center' }}>
                 {proposal.action === 'swap'
                   ? proposal.description
-                  : `Sent ${proposal.amount} ${proposal.asset || 'QOR'} to ${shortAddress(proposal.recipient, 12, 10)}`}
+                  : `${t('Sent')} ${proposal.amount} ${proposal.asset || 'QOR'} → ${shortAddress(proposal.recipient, 12, 10)}`}
               </Text>
               {!!swapResult.txHash && (
                 <Text style={{ color: colors.accent, fontFamily: fonts.monoRegular, fontSize: 12, marginTop: 10 }}>
@@ -666,34 +636,35 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
         ) : !!proposal && (
           <>
             <Eyebrow style={{ marginBottom: 6 }}>
-              {proposal.action === 'swap' ? 'Swap proposal' : 'Transfer proposal'}
+              {proposal.action === 'swap' ? t('Swap proposal') : t('Transfer proposal')}
             </Eyebrow>
             <Text style={{ color: colors.text, fontFamily: fonts.display, fontSize: 19, marginBottom: 5 }}>
               {proposal.action === 'swap'
-                ? proposal.description || 'Review this swap'
-                : `Send ${proposal.amount} ${proposal.asset || 'QOR'}`}
+                ? proposal.description || t('Review this swap')
+                : `${t('Send')} ${proposal.amount} ${proposal.asset || 'QOR'}`}
             </Text>
             {proposal.action !== 'swap' && (
               <Text style={{ color: colors.subtle, fontFamily: fonts.monoRegular, fontSize: 12, marginBottom: 14 }}>
-                To {shortAddress(proposal.recipient, 12, 10)}
+                {t('To')} {proposal.recipient}
               </Text>
             )}
             <Card pad={false}>
               <View style={{ paddingHorizontal: spacing.cardPad }}>
                 {proposal.action === 'swap' ? (
                   <>
-                    <KeyValue first label="You pay" value={`${proposal.amount} ${proposal.fromToken}`} />
-                    <KeyValue label="You receive" value={proposal.toToken} />
-                    {!!proposal.slippage && <KeyValue label="Slippage" value={`${proposal.slippage}%`} />}
+                    <KeyValue first label={t('You pay')} value={`${proposal.amount} ${proposal.fromToken}`} />
+                    <KeyValue label={t('You receive')} value={`${proposal.swapReview.expected} ${proposal.toToken}`} />
+                    <KeyValue label={t('Minimum received')} value={`${proposal.swapReview.minimum} ${proposal.toToken}`} />
+                    {!!proposal.slippage && <KeyValue label={t('Slippage')} value={`${proposal.slippage}%`} />}
                     {(() => {
-                      const fee = computeSwapFee(String(proposal.amount || '0'), swapFeeBps, treasuryAddress);
+                      const fee = proposal.swapReview.fee;
                       return (
                         <KeyValue
-                          label="Fee"
+                          label={t('Fee')}
                           value={
                             fee.applied
-                              ? `${fee.feeAmount} ${proposal.fromToken} + network gas`
-                              : 'Network gas only'
+                              ? `${fee.feeAmount} ${proposal.fromToken} + ${t('network gas')}`
+                              : t('Network gas only')
                           }
                         />
                       );
@@ -701,10 +672,10 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
                   </>
                 ) : (
                   <>
-                    <KeyValue first label="Amount" value={`${proposal.amount} ${proposal.asset || 'QOR'}`} />
-                    <KeyValue label="Recipient" value={shortAddress(proposal.recipient, 12, 10)} mono />
-                    {!!proposal.lane && <KeyValue label="Lane" value={proposal.lane} />}
-                    <KeyValue label="Network fee reserve" value={`~${nativeTransferFeeReserve(selectedNetwork)} QOR`} />
+                    <KeyValue first label={t('Amount')} value={`${proposal.amount} ${proposal.asset || 'QOR'}`} />
+                    <KeyValue label={t('Recipient')} value={shortAddress(proposal.recipient, 12, 10)} mono />
+                    {!!proposal.lane && <KeyValue label={t('Lane')} value={proposal.lane} />}
+                    <KeyValue label={t('Network fee reserve')} value={`~${nativeTransferFeeReserve(selectedNetwork)} QOR`} />
                   </>
                 )}
               </View>
@@ -721,26 +692,31 @@ export function HomeScreen({ wallet, auth, walletOps, walletsKey, contactsKey, n
             )}
             {proposal.action === 'swap' && !swapEnabled && (
               <View style={{ marginTop: 12 }}>
-                <Notice text="Swaps are temporarily disabled while QOR pools go live." />
+                <Notice text={t('Swaps are available on Diana testnet when enabled.')} />
               </View>
             )}
             <View style={{ gap: 10, marginTop: 16 }}>
               {proposal.action === 'swap' ? (
                 <Button
-                  label={!swapEnabled ? 'Swaps coming soon' : swapBusy ? 'Submitting…' : 'Confirm swap'}
+                  label={!swapEnabled ? t('Swaps coming soon') : swapBusy ? t('Submitting…') : t('Confirm swap')}
                   onPress={() => setSwapAuthOpen(true)}
                   disabled={!swapEnabled || swapBusy}
                   loading={swapBusy}
                 />
+              ) : balanceStatus === 'unavailable' ? (
+                <Button label={t('Retry balance check')} onPress={() => {
+                  setBalanceStatus('checking');
+                  setBalanceAttempt((attempt) => attempt + 1);
+                }} />
               ) : (
                 <Button
-                  label={proposalBalanceIssue ? 'Insufficient balance' : swapBusy ? 'Submitting…' : 'Confirm transaction'}
+                  label={balanceStatus === 'checking' ? t('Checking balance…') : proposalBalanceIssue ? t('Insufficient balance') : swapBusy ? t('Submitting…') : t('Confirm transaction')}
                   onPress={() => setTransferAuthOpen(true)}
-                  disabled={swapBusy || !!proposalBalanceIssue}
+                  disabled={balanceStatus !== 'ready' || swapBusy || !!proposalBalanceIssue}
                   loading={swapBusy}
                 />
               )}
-              <Button label="Dismiss" variant="secondary" onPress={() => closeProposal('dismissed')} disabled={swapBusy} />
+              <Button label={t('Dismiss')} variant="secondary" onPress={() => closeProposal('dismissed')} disabled={swapBusy} />
             </View>
           </>
         )}
@@ -790,6 +766,9 @@ function Dashboard({ tokens, send, onTab, selectedNetwork }: any) {
   const up = changePct >= 0;
   const trendColor = changePct === 0 ? colors.subtle : up ? colors.positive : colors.negative;
   const TrendIcon = up ? TrendingUp : TrendingDown;
+  const qorToken = tokens.find((token: any) => token.denom === 'uqor' || token.symbol === 'QOR');
+  const qorBalance = Number.parseFloat(String(qorToken?.balance || '0').replace(/,/g, ''));
+  const showQorTrend = qorToken?.priceLabel !== 'No price' && Number.isFinite(qorBalance) && qorBalance > 0;
 
   return (
     <View style={{ paddingTop: 8 }}>
@@ -799,7 +778,7 @@ function Dashboard({ tokens, send, onTab, selectedNetwork }: any) {
         onPress={() => onTab('Wallet')}
       >
         <AmountText size={32}>{formatUsdDisplay(totalUsd)}</AmountText>
-        <View style={{ alignItems: 'flex-end', flexDirection: 'row', gap: 12, marginTop: 14 }}>
+        {showQorTrend && <View style={{ alignItems: 'flex-end', flexDirection: 'row', gap: 12, marginTop: 14 }}>
           <View style={{ flex: 1, gap: 7 }}>
             {/* Chip only renders when there is real movement — no filler text. */}
             {changeUsd !== 0 && (
@@ -827,7 +806,7 @@ function Dashboard({ tokens, send, onTab, selectedNetwork }: any) {
                     {`${up ? '+' : '−'}${Math.abs(changePct).toFixed(2)}%`}
                   </Text>
                 </View>
-                <Text style={{ color: colors.text, fontFamily: fonts.monoRegular, fontSize: 12.5 }}>
+                <Text style={{ color: trendColor, fontFamily: fonts.mono, fontSize: 12.5 }}>
                   {`${up ? '+' : '−'}$${Math.abs(changeUsd).toFixed(2)}`}
                 </Text>
               </View>
@@ -845,7 +824,7 @@ function Dashboard({ tokens, send, onTab, selectedNetwork }: any) {
             </Text>
           </View>
           <TrendSparkline changePct={changePct} color={trendColor} />
-        </View>
+        </View>}
       </Card>
 
       <View style={{ marginTop: 26 }}>
