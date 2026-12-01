@@ -1,12 +1,13 @@
 # Aegis AI Wallet
 
-Aegis is a self-custody mobile wallet for QoreChain. Its AI assistant lets you ask questions about your wallet and prepare transfers in plain English. For example, ask it to send 1 QOR to a wallet address. Aegis shows you the recipient, amount, and fee to review before you approve and sign on your phone.
+Aegis is a self-custody wallet for QoreChain, available on Android and as a browser extension. You can send and receive tokens, track your balances and activity, and connect to decentralized apps. This repository contains the mobile app.
 
-## What you can do
+## What you can do on mobile
 
-- Send and receive QOR and other native QoreChain tokens, check balances, and view transaction history.
-- Get a swap quote and exchange native tokens directly through QoreChain on the Diana testnet.
-- Connect to decentralized apps through the built-in browser and review their signing requests.
+- Send QOR and other native tokens, review the network fee, and follow each transfer in your activity history.
+- Get a quote and swap native tokens through QoreChain on the Diana testnet.
+- Open a decentralized app in the built-in browser and review what it asks you to sign.
+- Ask the AI assistant to prepare a transfer in plain English, then check the recipient and amount before approving it.
 
 Your signing keys stay on your device. For native transactions, Aegis pairs a classical secp256k1 signature with an ML-DSA-87 post-quantum signature.
 
