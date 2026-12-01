@@ -1,0 +1,22 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+  <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+    <item name="colorPrimary">@color/colorPrimary</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <!-- Black fallback while React starts. Android 12 uses the separate
+         128dp splash_native_logo above for the visible starting logo. -->
+    <item name="android:windowBackground">@drawable/splash_window_background</item>
+  </style>
+  <style name="Theme.App.SplashScreen" parent="Theme.SplashScreen">
+    <item name="windowSplashScreenBackground">@color/splashscreen_background</item>
+    <!-- Intentionally a fully transparent icon: Android 12 rescales whatever
+         it is given into its own masked icon box via SystemUI's scaler, which
+         is the pipeline that blurs this logo and whose final size we cannot
+         control (so it never matches React's start size). We draw our own
+         overlay in MainActivity instead — see showNativeSplashOverlay. -->
+    <item name="windowSplashScreenAnimatedIcon">@drawable/splashscreen_logo</item>
+    <item name="postSplashScreenTheme">@style/AppTheme</item>
+    <item name="android:windowSplashScreenBehavior">icon_preferred</item>
+  </style>
+</resources>

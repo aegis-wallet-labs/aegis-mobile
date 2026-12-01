@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Android 12 scales this drawable into a masked 288dp icon box. Keep the
+       logo small inside a full-size canvas so the system cannot crop it. -->
+  <item
+    android:width="288dp"
+    android:height="288dp"
+    android:gravity="center">
+    <shape android:shape="rectangle">
+      <solid android:color="@android:color/transparent" />
+    </shape>
+  </item>
+  <item
+    android:width="96dp"
+    android:height="74dp"
+    android:gravity="center">
+    <bitmap
+      android:antialias="true"
+      android:filter="true"
+      android:gravity="fill"
+      android:src="@drawable/splash_window_logo_full" />
+  </item>
+</layer-list>

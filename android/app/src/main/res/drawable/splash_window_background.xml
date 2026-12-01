@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain black. The starting-window preview is rendered by SystemUI, whose
+     cheap bitmap pipeline is what blurred every logo variant we tried (the
+     red-dot diagnosis). The logo is instead drawn by MainActivity as a real
+     ImageView — the app's own hardware-accelerated rendering, the same stack
+     that draws the sharp in-app (green-dot) logo. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item android:drawable="@color/splashscreen_background" />
+</layer-list>

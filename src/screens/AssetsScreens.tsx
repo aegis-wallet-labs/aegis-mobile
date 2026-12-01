@@ -14,13 +14,14 @@ import {
   Menu,
   Plus,
   QrCode,
+  RefreshCw,
   ShieldCheck,
   Wallet,
   X,
   XCircle,
 } from 'lucide-react-native';
-import { useEffect, useState } from 'react';
-import { Image, Keyboard, Modal, Pressable, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { AccessibilityInfo, Animated, Image, Keyboard, Modal, Pressable, Text, TextInput, View } from 'react-native';
 import QRCode from 'react-native-qrcode-svg';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useWalletActivity, useWalletAssets, useWalletNfts } from '../hooks';
@@ -37,8 +38,9 @@ import {
   shortAddress,
   submitNftTransfer,
   submitTokenTransfer,
+  transactionFeeReserve,
 } from '../qoreWallet';
-import { formatAmountDisplay, formatUsdDisplay } from '../format';
+import { formatAmountDisplay, formatTransactionTimestamp, formatUsdCompact, formatUsdDisplay, formatTokenSupply, formatPercent } from '../format';
 import { getContacts, recordLocalTx, saveImportedToken, updateLocalTx } from '../walletStorage';
 import { suppressAutoLock } from '../authLock';
 import { ContactPickerSheet, SaveContactSheet } from './ContactsScreens';
@@ -67,11 +69,134 @@ import {
   usePullRefresh,
 } from '../ui';
 import { AuthGateModal } from './AuthScreens';
+import { isNativeToken } from '../launchPolicy';
+import { StakingScreen } from './StakingScreen';
 
-function vmKeyForToken(token: any) {
-  if (token?.vm === 'EVM') return 'evm';
-  if (token?.vm === 'SVM') return 'svm';
-  return 'native';
+function AnimatedStakeButton({ onPress }: { onPress: () => void }) {
+  const { colors } = useTheme();
+  const signal = useRef(new Animated.Value(0)).current;
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => { if (active) setReducedMotion(enabled); })
+      .catch(() => {});
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReducedMotion);
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      signal.stopAnimation();
+      signal.setValue(0);
+      return undefined;
+    }
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.delay(1100),
+        Animated.timing(signal, { toValue: 1, duration: 850, useNativeDriver: true }),
+        Animated.delay(3200),
+        Animated.timing(signal, { toValue: 0, duration: 0, useNativeDriver: true }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [reducedMotion, signal]);
+
+  const scale = signal.interpolate({
+    inputRange: [0, 0.45, 1],
+    outputRange: [1, 1.035, 1],
+  });
+  const shineX = signal.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-42, 92],
+  });
+  const shineOpacity = signal.interpolate({
+    inputRange: [0, 0.18, 0.82, 1],
+    outputRange: [0, 0.16, 0.16, 0],
+  });
+
+  return (
+    <Animated.View style={{ transform: [{ scale }] }}>
+      <Pressable
+        accessibilityLabel="Stake QOR"
+        accessibilityRole="button"
+        onPress={onPress}
+        style={({ pressed }) => ({
+          backgroundColor: colors.accentSoft,
+          borderColor: `${colors.accent}42`,
+          borderRadius: 999,
+          borderWidth: 1,
+          opacity: pressed ? 0.72 : 1,
+          overflow: 'hidden',
+          paddingHorizontal: 14,
+          paddingVertical: 9,
+        })}
+      >
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            backgroundColor: colors.accent,
+            bottom: -10,
+            opacity: shineOpacity,
+            position: 'absolute',
+            top: -10,
+            transform: [{ translateX: shineX }, { skewX: '-18deg' }],
+            width: 22,
+          }}
+        />
+        <Text style={{ color: colors.accent, fontFamily: fonts.mono, fontSize: 10.5, letterSpacing: 1 }}>
+          STAKE
+        </Text>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+function MarketShimmer({ width, height = 11 }: { width: number | `${number}%`; height?: number }) {
+  const { colors } = useTheme();
+  const opacity = useRef(new Animated.Value(0.46)).current;
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => { if (active) setReducedMotion(enabled); })
+      .catch(() => {});
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReducedMotion);
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      opacity.stopAnimation();
+      opacity.setValue(0.62);
+      return undefined;
+    }
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 0.92, duration: 650, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.46, duration: 650, useNativeDriver: true }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [opacity, reducedMotion]);
+
+  return (
+    <Animated.View
+      accessible={false}
+      importantForAccessibility="no-hide-descendants"
+      style={{ backgroundColor: colors.borderSoft, borderRadius: 999, height, opacity, width }}
+    />
+  );
 }
 
 export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToken, onOpenBrowser, openActivityKey, consumeAction }: any) {
@@ -84,8 +209,8 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
   const [refreshKey, setRefreshKey] = useState(0);
   const [assetTab, setAssetTab] = useState<'tokens' | 'nfts'>('tokens');
 
-  const { tokens: walletTokens, error: assetError } = useWalletAssets(wallet, selectedNetwork, refreshKey);
-  const { activity, hydrated: activityHydrated } = useWalletActivity(wallet, selectedNetwork, refreshKey);
+  const { tokens: walletTokens, hydrated: assetsHydrated, error: assetError } = useWalletAssets(wallet, selectedNetwork, refreshKey);
+  const { activity, hydrated: activityHydrated, error: activityError } = useWalletActivity(wallet, selectedNetwork, refreshKey);
   const { nfts, hydrated: nftsHydrated } = useWalletNfts(wallet, selectedNetwork, refreshKey);
 
   // Side-menu "Activity" lands on this tab and opens the full history.
@@ -168,6 +293,9 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
         <IconBtn onPress={onMenu}>
           <Menu color={colors.text} size={20} strokeWidth={2.2} />
         </IconBtn>
+        <AnimatedStakeButton
+          onPress={() => nav.push(<StakingScreen wallet={wallet} auth={auth} selectedNetwork={selectedNetwork} />)}
+        />
       </View>
 
       <Screen refreshControl={refresh}>
@@ -207,7 +335,7 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
               numberOfLines={1}
               ellipsizeMode="middle"
             >
-              {addressCopied ? 'Copied' : wallet.accounts.native.address}
+              {addressCopied ? t('Copied!') : wallet.accounts.native.address}
             </Text>
             {addressCopied ? (
               <Check color={colors.positive} size={14} strokeWidth={2.6} />
@@ -322,27 +450,50 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
           </IconBtn>
         </View>
         <Card pad={false}>
-          {walletTokens.map((token: any, index: number) => (
-            <ListRow
-              key={token.symbol}
-              first={index === 0}
-              leading={<TokenIcon symbol={token.symbol} />}
-              title={token.symbol}
-              titleRight={token.erc20Address ? <Pill label="ERC-20" /> : undefined}
-              sub={token.priceLabel || 'Price unavailable'}
-              trailing={
-                <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 14, fontVariant: ['tabular-nums'] }}>
-                    {balanceVisible ? token.balanceDisplay || token.balance : '••••'}
+          {walletTokens.map((token: any, index: number) => {
+            const rawChange = token?.change24h;
+            const tokenChange = rawChange == null || rawChange === '' ? null : Number(rawChange);
+            const valueColor = tokenChange == null || !Number.isFinite(tokenChange) || tokenChange === 0
+              ? colors.subtle
+              : tokenChange > 0
+                ? colors.positive
+                : colors.negative;
+
+            return (
+              <ListRow
+                key={token.symbol}
+                first={index === 0}
+                leading={<TokenIcon symbol={token.symbol} />}
+                title={token.symbol}
+                titleRight={token.erc20Address ? <Pill label="ERC-20" /> : token.svmMint ? <Pill label="SPL" /> : undefined}
+                sub={assetsHydrated ? (
+                  <Text style={{ color: colors.subtle, fontFamily: fonts.displaySemi, fontSize: 12.5 }} numberOfLines={1}>
+                    {token.priceLabel || 'Price unavailable'}
                   </Text>
-                  <Text style={{ color: colors.subtle, fontSize: 12, marginTop: 2 }}>
-                    {balanceVisible ? token.usdValue || '—' : '••'}
-                  </Text>
-                </View>
-              }
-              onPress={() => openTokenDetail(token)}
-            />
-          ))}
+                ) : <MarketShimmer width={68} />}
+                trailing={
+                  <View style={{ alignItems: 'flex-end' }}>
+                    {assetsHydrated ? (
+                      <>
+                        <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 14, fontVariant: ['tabular-nums'] }}>
+                          {balanceVisible ? token.balanceDisplay || token.balance : '••••'}
+                        </Text>
+                        <Text style={{ color: valueColor, fontFamily: fonts.displaySemi, fontSize: 12, marginTop: 2 }}>
+                          {balanceVisible ? token.usdValue || '—' : '••'}
+                        </Text>
+                      </>
+                    ) : (
+                      <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                        <MarketShimmer width={72} height={13} />
+                        <MarketShimmer width={54} height={10} />
+                      </View>
+                    )}
+                  </View>
+                }
+                onPress={() => openTokenDetail(token)}
+              />
+            );
+          })}
         </Card>
 
         <SectionHeader
@@ -355,7 +506,9 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
         <Card pad={false}>
           {activity.length === 0 ? (
             !activityHydrated ? (
-              <EmptyState title="Loading activity…" />
+              <ActivityLoadingRows count={3} />
+            ) : activityError ? (
+              <ActivityErrorState message={activityError} onRetry={() => setRefreshKey((key) => key + 1)} />
             ) : (
               <EmptyState
                 icon={<Wallet color={colors.accent} size={22} strokeWidth={2} />}
@@ -391,16 +544,34 @@ export function AssetsScreen({ wallet, auth, selectedNetwork, onMenu, onSwapToke
 function ActivityRow({ item, first, onPress }: any) {
   const { colors } = useTheme();
   const { t } = useI18n();
+  const stakingEvent = item.kind === 'stake';
+  const stakingType = String(item.transactionType || item.title || '').toLowerCase();
+  const rewardClaim = stakingEvent && /claim/.test(stakingType);
+  const delegated = stakingEvent && /^delegate$/.test(stakingType);
+  const stakeMovement = stakingEvent && /move|reinvest|redelegate|restake/.test(stakingType);
   const outgoing = item.kind
-    ? item.kind === 'send' || item.kind === 'swap'
+    ? item.kind === 'send' || item.kind === 'swap' || delegated
     : /send|sent|transfer|swap/i.test(item.title || '');
   const securityEvent = item.kind === 'security';
-  const DirectionIcon = securityEvent ? ShieldCheck : outgoing ? ArrowUpRight : ArrowDownLeft;
+  const DirectionIcon = item.kind === 'swap' ? RefreshCw : securityEvent
+    ? ShieldCheck
+    : stakeMovement
+      ? RefreshCw
+      : stakingEvent && /unstake|undelegate/.test(stakingType)
+        ? Clock
+        : outgoing
+          ? ArrowUpRight
+          : ArrowDownLeft;
+  const formattedAmount = item.amount
+    ? formatAmountDisplay(item.amount).replace(/\.00$/, '')
+    : '';
+  const amountPrefix = rewardClaim || (!stakingEvent && !outgoing) ? '+' : outgoing ? '−' : '';
   const amountLabel = item.amount
-    ? `${outgoing ? '−' : '+'}${item.amount} ${item.symbol || ''}`.trim()
+    ? `${amountPrefix}${formattedAmount} ${item.symbol || ''}`.trim()
     : securityEvent
       ? ''
       : shortAddress(item.hash, 6, 4);
+  const timestampLabel = formatTransactionTimestamp(item.timestamp);
   return (
     <ListRow
       first={first}
@@ -422,7 +593,10 @@ function ActivityRow({ item, first, onPress }: any) {
               <ShieldCheck color={colors.accent} size={20} strokeWidth={2.2} />
             </View>
           ) : (
-            <TokenIcon symbol={item.symbol || '?'} size={40} />
+            // Every QoreChain tx moves or spends QOR (fees are uqor), so QOR is
+            // the right default icon — only a genuinely different token changes
+            // it. The row TITLE carries what the tx actually was.
+            <TokenIcon symbol={item.symbol || 'QOR'} size={40} />
           )}
           <View
             style={{
@@ -439,26 +613,87 @@ function ActivityRow({ item, first, onPress }: any) {
               width: 18,
             }}
           >
-            <DirectionIcon color={securityEvent ? colors.accent : outgoing ? colors.muted : colors.positive} size={11} strokeWidth={2.6} />
+            <DirectionIcon color={securityEvent || stakingEvent && !rewardClaim ? colors.accent : outgoing ? colors.muted : colors.positive} size={11} strokeWidth={2.6} />
           </View>
         </View>
       }
       title={t(item.title)}
-      sub={t(item.status)}
-      trailing={
-        <Text
-          style={{
-            color: item.amount ? (outgoing ? colors.text : colors.positive) : colors.subtle,
-            fontFamily: item.amount ? fonts.displaySemi : fonts.monoRegular,
-            fontSize: item.amount ? 13.5 : 11.5,
-            fontVariant: ['tabular-nums'],
-          }}
-        >
-          {amountLabel}
-        </Text>
-      }
+      sub={item.swap?.outputSymbol ? `${item.symbol} → ${item.swap.outputSymbol} · ${t(item.status)}` : t(item.status)}
+      trailing={(
+        <View style={{ alignItems: 'flex-end', marginLeft: 10 }}>
+          <Text
+            style={{
+              color: item.amount ? (rewardClaim ? colors.positive : colors.text) : colors.subtle,
+              fontFamily: item.amount ? fonts.displaySemi : fonts.monoRegular,
+              fontSize: item.amount ? 13.5 : 11.5,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
+            {amountLabel}
+          </Text>
+          {!!timestampLabel && (
+            <Text style={{ color: colors.subtle, fontSize: 8, fontVariant: ['tabular-nums'], marginTop: 3 }}>
+              {timestampLabel}
+            </Text>
+          )}
+        </View>
+      )}
       onPress={onPress}
     />
+  );
+}
+
+function ActivityLoadingRows({ count = 4 }: { count?: number }) {
+  const { colors } = useTheme();
+  const opacity = useRef(new Animated.Value(0.48)).current;
+
+  useEffect(() => {
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 0.9, duration: 650, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.48, duration: 650, useNativeDriver: true }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [opacity]);
+
+  return (
+    <>
+      {Array.from({ length: count }, (_, index) => (
+        <View
+          key={index}
+          style={{
+            alignItems: 'center',
+            borderTopColor: colors.borderSoft,
+            borderTopWidth: index ? 1 : 0,
+            flexDirection: 'row',
+            gap: 12,
+            paddingHorizontal: spacing.cardPad,
+            paddingVertical: 14,
+          }}
+        >
+          <Animated.View style={{ backgroundColor: colors.borderSoft, borderRadius: 20, height: 40, opacity, width: 40 }} />
+          <View style={{ flex: 1, gap: 7 }}>
+            <Animated.View style={{ backgroundColor: colors.borderSoft, borderRadius: 6, height: 14, opacity, width: '48%' }} />
+            <Animated.View style={{ backgroundColor: colors.borderSoft, borderRadius: 5, height: 11, opacity, width: '31%' }} />
+          </View>
+          <View style={{ alignItems: 'flex-end', gap: 7, width: 88 }}>
+            <Animated.View style={{ backgroundColor: colors.borderSoft, borderRadius: 6, height: 14, opacity, width: 76 }} />
+            <Animated.View style={{ backgroundColor: colors.borderSoft, borderRadius: 5, height: 10, opacity, width: 62 }} />
+          </View>
+        </View>
+      ))}
+    </>
+  );
+}
+
+function ActivityErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <View style={{ gap: 12, padding: spacing.cardPad }}>
+      <Notice text={message} tone="error" />
+      <Button label="Try again" small variant="secondary" onPress={onRetry} />
+    </View>
   );
 }
 
@@ -469,18 +704,24 @@ export function AllActivityScreen({ wallet, activity: initialActivity, selectedN
   const [refreshKey, setRefreshKey] = useState(0);
   // Self-fetch so pull-to-refresh has something to reload; the pushed-in
   // snapshot seeds the first paint via the hook's cache.
-  const { activity: fetched } = useWalletActivity(wallet, selectedNetwork, refreshKey);
+  const { activity: fetched, hydrated, error } = useWalletActivity(wallet, selectedNetwork, refreshKey);
   const activity = wallet ? fetched : initialActivity || [];
   const refresh = usePullRefresh(() => setRefreshKey((key) => key + 1));
   return (
     <PushedScreen title={t('Activity')} onBack={nav.pop} refreshControl={wallet ? refresh : undefined}>
       <Card pad={false}>
         {activity.length === 0 ? (
-          <EmptyState
-            icon={<Wallet color={colors.accent} size={22} strokeWidth={2} />}
-            title="No activity yet"
-            body="Your transactions appear here as soon as you send, receive, or swap."
-          />
+          !hydrated ? (
+            <ActivityLoadingRows />
+          ) : error ? (
+            <ActivityErrorState message={error} onRetry={() => setRefreshKey((key) => key + 1)} />
+          ) : (
+            <EmptyState
+              icon={<Wallet color={colors.accent} size={22} strokeWidth={2} />}
+              title="No activity yet"
+              body="Your transactions appear here as soon as you send, receive, swap, or stake."
+            />
+          )
         ) : (
           activity.map((item: any, index: number) => (
             <ActivityRow
@@ -503,11 +744,17 @@ export function TokenDetailScreen({ token: initialToken, wallet, selectedNetwork
   const nav = useNav();
   const [refreshKey, setRefreshKey] = useState(0);
   // Pull-to-refresh re-fetches balances/price; falls back to the snapshot.
-  const { tokens } = useWalletAssets(wallet, selectedNetwork, refreshKey);
+  const { tokens, hydrated: assetsHydrated } = useWalletAssets(wallet, selectedNetwork, refreshKey);
   const token = (selectedNetwork && tokens.find((row: any) => row.denom === initialToken.denom)) || initialToken;
   const refresh = usePullRefresh(() => setRefreshKey((key) => key + 1));
-  const vmKey = vmKeyForToken(token);
-  const address = wallet.accounts[vmKey].address;
+  const address = wallet.accounts.native.address;
+  const rawMarketChange = token?.change24h;
+  const marketChange = rawMarketChange == null || rawMarketChange === '' ? null : Number(rawMarketChange);
+  const marketChangeColor = marketChange == null || !Number.isFinite(marketChange) || marketChange === 0
+    ? colors.subtle
+    : marketChange > 0
+      ? colors.positive
+      : colors.negative;
 
   return (
     <PushedScreen
@@ -530,14 +777,23 @@ export function TokenDetailScreen({ token: initialToken, wallet, selectedNetwork
         </View>
       }
     >
-      <Card eyebrow="Balance" eyebrowRight={<Pill label={token.vm || 'Native'} />}>
+      <Card eyebrow="Balance" eyebrowRight={<Pill label="Native" />}>
         <View style={{ alignItems: 'center', flexDirection: 'row', gap: 14 }}>
           <TokenIcon symbol={token.symbol} size={48} />
           <View style={{ flex: 1 }}>
-            <AmountText size={30}>{`${token.balanceDisplay || formatAmountDisplay(token.balance)} ${token.symbol}`}</AmountText>
-            <Text style={{ color: colors.subtle, fontSize: 13, marginTop: 4 }}>
-              {token.usdValue || '$0.00'}
-            </Text>
+            {assetsHydrated ? (
+              <>
+                <AmountText size={30}>{`${token.balanceDisplay || formatAmountDisplay(token.balance)} ${token.symbol}`}</AmountText>
+                <Text style={{ color: colors.subtle, fontSize: 13, marginTop: 4 }}>
+                  {token.usdValue || '$0.00'}
+                </Text>
+              </>
+            ) : (
+              <View style={{ gap: 9 }}>
+                <MarketShimmer width="68%" height={27} />
+                <MarketShimmer width={82} height={11} />
+              </View>
+            )}
           </View>
         </View>
       </Card>
@@ -546,24 +802,28 @@ export function TokenDetailScreen({ token: initialToken, wallet, selectedNetwork
       <Card pad={false}>
         <View style={{ paddingHorizontal: spacing.cardPad }}>
           {/* Real AMM-derived price when a pool exists; honest otherwise. */}
-          <KeyValue
-            first
-            label="Price"
-            value={token.priceLabel && token.priceLabel !== 'No price' ? token.priceLabel : 'Not available'}
-          />
-          <KeyValue label="Market cap" value="Not available" />
-          <KeyValue
-            label="Total supply"
-            value={token.symbol === 'QOR' ? '4,500,000,000 QOR' : 'Not available'}
-          />
-          <KeyValue label="24h change" value="Not available" />
+           <KeyValue
+             first
+             label={selectedNetwork === 'testnet' && token.denom === 'uqor' ? 'Mainnet reference price' : 'Price'}
+             value={assetsHydrated
+               ? token.priceDetailLabel || (token.priceLabel && token.priceLabel !== 'No price' ? token.priceLabel : 'Not available')
+               : <MarketShimmer width={84} />}
+           />
+           <KeyValue label="Market cap" value={assetsHydrated ? formatUsdCompact(token.marketCapUsd) : <MarketShimmer width={84} />} />
+           <KeyValue label="Fully diluted valuation" value={assetsHydrated ? formatUsdCompact(token.fullyDilutedValuationUsd) : <MarketShimmer width={84} />} />
+           <KeyValue label="Circulating supply" value={assetsHydrated ? formatTokenSupply(token.circulatingSupply, token.symbol) : <MarketShimmer width={84} />} />
+           <KeyValue
+             label="24h change"
+             value={assetsHydrated ? formatPercent(token.change24h) : <MarketShimmer width={84} />}
+             valueColor={assetsHydrated ? marketChangeColor : undefined}
+           />
         </View>
       </Card>
 
       <SectionHeader title="Token info" />
       <Card pad={false}>
         <View style={{ paddingHorizontal: spacing.cardPad }}>
-          <KeyValue first label="Network" value={token.vm || 'Native'} />
+          <KeyValue first label="Network" value="Native" />
           <KeyValue label="Denom" value={token.denom} mono />
           <KeyValue
             label="Address"
@@ -588,7 +848,7 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
   // here without leaving the screen; falls back to the pushed-in snapshot.
   const { activity } = useWalletActivity(wallet, selectedNetwork, refreshKey);
   const item =
-    (wallet && activity.find((row: any) => row.hash && row.hash === initialItem.hash)) || initialItem;
+    (wallet && activity.find((row: any) => (row.hash && row.hash === initialItem.hash) || (row.id && row.id === initialItem.id))) || initialItem;
   const refresh = usePullRefresh(() => setRefreshKey((key) => key + 1));
   // Status drives the pill tone: settled → positive, failed/rejected →
   // negative, everything still in-flight → neutral (pending).
@@ -596,6 +856,7 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
   const failed = /fail|error|reject|declin|revert/i.test(status);
   const confirmed = !failed && /confirm|success|complete|settled/i.test(status);
   const statusTone = failed ? 'negative' : confirmed ? 'positive' : 'neutral';
+  const transactionType = item.transactionType || item.title || 'Transaction';
   // Local placeholders do not identify an on-chain transaction. Any other hash,
   // including a failed transaction hash, remains useful in the explorer.
   const hasRealHash = Boolean(item.hash) && !String(item.hash).startsWith('local_');
@@ -640,7 +901,7 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
           <TokenIcon symbol={item.symbol || 'QOR'} size={44} />
           <View style={{ flex: 1 }}>
             <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 18 }}>
-              {item.title}
+              {t(item.title || 'Transaction')}
             </Text>
             {!!item.height && (
               <Text style={{ color: colors.subtle, fontSize: 13, marginTop: 5 }}>
@@ -666,15 +927,39 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
       <SectionHeader title={t('Details')} />
       <Card pad={false}>
         <View style={{ paddingHorizontal: spacing.cardPad }}>
+          <KeyValue first label="Transaction type" value={t(transactionType)} />
           {!!item.description && (
-            <KeyValue first label={t('Security')} value={t('Quantum key registered')} />
+            <KeyValue label={t('Security')} value={t('Quantum key registered')} />
           )}
           {!!item.amount && (
-            <KeyValue first={!item.description} label={t('Amount')} value={`${item.amount} ${item.symbol || ''}`.trim()} />
+            <KeyValue label={item.kind === 'swap' ? 'Swap input' : t('Amount')} value={`${item.kind === 'swap' ? item.amount : formatAmountDisplay(item.amount).replace(/\.00$/, '')} ${item.symbol || ''}`.trim()} />
+          )}
+          {item.swap && <>
+            <KeyValue label="Output token" value={item.swap.outputSymbol} />
+            {!!item.swap.received && <KeyValue label="Received" value={item.swap.received + ' ' + item.swap.outputSymbol} />}
+            {!!item.swap.minimum && <KeyValue label="Minimum received" value={item.swap.minimum + ' ' + item.swap.outputSymbol} />}
+            {!!item.swap.serviceFee && <KeyValue label="AEGIS fee" value={item.swap.serviceFee + ' ' + item.symbol} />}
+            {!!item.swap.networkFee && <KeyValue label="Network fee" value={item.swap.networkFee} />}
+            {!!item.swap.poolId && <KeyValue label="QoreChain AMM pool" value={'#' + item.swap.poolId} />}
+          </>}
+          {!!item.validatorAddress && (
+            <KeyValue
+              label={item.destinationValidatorAddress ? 'From validator' : 'Validator'}
+              value={shortAddress(item.validatorAddress, 12, 10)}
+              mono
+              onPress={() => copy('validator', item.validatorAddress)}
+            />
+          )}
+          {!!item.destinationValidatorAddress && (
+            <KeyValue
+              label="To validator"
+              value={shortAddress(item.destinationValidatorAddress, 12, 10)}
+              mono
+              onPress={() => copy('destinationValidator', item.destinationValidatorAddress)}
+            />
           )}
           {!!item.counterparty && (
             <KeyValue
-              first={!item.amount && !item.description}
               label={item.kind === 'receive' ? t('From') : t('To')}
               value={shortAddress(item.counterparty, 12, 10)}
               mono
@@ -683,7 +968,6 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
           )}
           {hasRealHash && (
             <KeyValue
-              first={!item.amount && !item.counterparty && !item.description}
               label={t('Hash')}
               value={shortAddress(item.hash, 12, 10)}
               mono
@@ -691,6 +975,9 @@ export function TransactionDetailScreen({ item: initialItem, wallet, selectedNet
             />
           )}
           {!!item.height && <KeyValue label={t('Block')} value={String(item.height)} mono />}
+          {!!formatTransactionTimestamp(item.timestamp) && (
+            <KeyValue label={t('Time')} value={formatTransactionTimestamp(item.timestamp)} />
+          )}
           <KeyValue label="Network" value={network.shortName} />
           {hasRealHash && !!item.explorerUrl && (
             <KeyValue
@@ -713,20 +1000,31 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
   const [recipient, setRecipient] = useState('');
   const [amount, setAmount] = useState('');
   const [memo, setMemo] = useState('');
-  const [asset, setAsset] = useState(initialToken);
+  const sendableTokens = tokens.filter(isNativeToken);
+  const [asset, setAsset] = useState(isNativeToken(initialToken) ? initialToken : sendableTokens[0] || defaultTokens[0]);
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [contactsOpen, setContactsOpen] = useState(false);
   const amountGlow = useFocusGlow();
   const recipientGlow = useFocusGlow();
   const [error, setError] = useState('');
+  const [feeReserve, setFeeReserve] = useState(nativeTransferFeeReserve(selectedNetwork));
+  const recipientValue = recipient.trim();
+  const recipientUnsupported = Boolean(recipientValue) && !isValidWalletAddress(recipientValue);
+
+  useEffect(() => {
+    let active = true;
+    transactionFeeReserve(wallet, selectedNetwork, 700000).then((value) => { if (active) setFeeReserve(value); }).catch(() => {});
+    return () => { active = false; };
+  }, [wallet.mnemonic, wallet.derivationType, wallet.accountIndex, selectedNetwork]);
 
   const amountNumber = Number.parseFloat(amount || '0');
   const balanceNumber = Number.parseFloat(asset.balance || '0');
   const amountValid = Number.isFinite(amountNumber) && amountNumber > 0;
   const insufficient = amountValid && amountNumber > balanceNumber;
-  const feeReserve = nativeTransferFeeReserve(selectedNetwork);
-  const maxNativeSendable = asset.denom === 'uqor' ? maxSendableQor(asset.balance || '0', selectedNetwork) : null;
+  const maxNativeSendable = asset.denom === 'uqor'
+    ? Math.max(0, balanceNumber - Number.parseFloat(feeReserve || '0')).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')
+    : null;
   const qorForFees = tokens.find((token: any) => token.denom === 'uqor');
   const feeReserveInsufficient = amountValid && (
     asset.denom === 'uqor'
@@ -760,7 +1058,7 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
       return;
     }
     if (!isValidWalletAddress(recipient)) {
-      setError(t('Enter a valid QoreChain wallet address.'));
+      setError('Unsupported address format.');
       return;
     }
     try {
@@ -770,6 +1068,7 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
         toAddress: recipient,
         amount,
         networkKey: selectedNetwork,
+        memo,
       });
       nav.push(
         <SendReviewScreen
@@ -795,9 +1094,9 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
       onBack={nav.pop}
       footer={
         <Button
-          label={feeReserveInsufficient ? 'Insufficient QOR for fees' : insufficient ? `${t('Insufficient balance')} � ${asset.symbol}` : t('Review transaction')}
+          label={feeReserveInsufficient ? 'Insufficient QOR for fees' : insufficient ? `${t('Insufficient balance')} · ${asset.symbol}` : t('Review transaction')}
           onPress={review}
-          disabled={blockedByBalance || !amountValid || !recipient.trim()}
+          disabled={blockedByBalance || !amountValid || !recipientValue || recipientUnsupported}
         />
       }
     >
@@ -826,7 +1125,9 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
               fontFamily: fonts.display,
               fontSize: 34,
               letterSpacing: -0.5,
+              minHeight: 56,
               padding: 0,
+              textAlignVertical: 'center',
             }}
             {...amountGlow.inputProps}
             value={amount}
@@ -878,8 +1179,10 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
               color: colors.text,
               flex: 1,
               fontFamily: fonts.monoRegular,
-              fontSize: 13,
+              fontSize: 12,
+              minHeight: 48,
               padding: 0,
+              textAlignVertical: 'center',
             }}
             {...recipientGlow.inputProps}
             value={recipient}
@@ -887,7 +1190,7 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
               setRecipient(next);
               setError('');
             }}
-            placeholder="qor1… or 0x… address"
+            placeholder="qor1… address"
             placeholderTextColor={colors.faint}
             autoCapitalize="none"
             autoCorrect={false}
@@ -900,6 +1203,11 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
           </IconBtn>
         </View>
       </Card>
+      {recipientUnsupported && (
+        <Text style={{ color: colors.negative, fontSize: 12.5, marginTop: 8 }}>
+          Unsupported address format.
+        </Text>
+      )}
 
       <SectionHeader title={`${t('Memo')} (${t('optional')})`} />
       <Card>
@@ -912,7 +1220,9 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
               flex: 1,
               fontFamily: fonts.monoRegular,
               fontSize: 13,
+              minHeight: 48,
               padding: 0,
+              textAlignVertical: 'center',
             }}
             value={memo}
             onChangeText={(next) => {
@@ -936,7 +1246,7 @@ export function SendScreen({ wallet, auth, tokens = [], initialToken, selectedNe
       <TokenSelectSheet
         visible={assetPickerOpen}
         onClose={() => setAssetPickerOpen(false)}
-        tokens={tokens}
+        tokens={sendableTokens}
         onSelect={(next) => {
           setAsset(next);
           setError('');
@@ -1006,6 +1316,8 @@ export function SendReviewScreen({ wallet, auth, asset, amount, recipient, memo 
     try {
       const res = await submitTokenTransfer({
         mnemonic: wallet.mnemonic,
+        derivationType: wallet.derivationType,
+        accountIndex: wallet.accountIndex,
         token: asset,
         toAddress: recipient,
         amount,
@@ -1120,7 +1432,7 @@ export function SendReviewScreen({ wallet, auth, asset, amount, recipient, memo 
   );
 }
 
-function TransferResultPanel({ status, amount, symbol, recipient, errorText, txHash, explorerUrl, network }: any) {
+export function TransferResultPanel({ status, amount, symbol, recipient, description, errorText, txHash, explorerUrl, network }: any) {
   const { t } = useI18n();
   const { colors } = useTheme();
   const success = status === 'success';
@@ -1139,11 +1451,11 @@ function TransferResultPanel({ status, amount, symbol, recipient, errorText, txH
           {`${amount} ${symbol}`}
         </AmountText>
         <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginTop: 8, textAlign: 'center' }}>
-          {pending
+          {description || (pending
             ? `Sending to ${shortAddress(recipient, 10, 8)} — confirming on-chain…`
             : success
               ? `Sent to ${shortAddress(recipient, 10, 8)}`
-              : errorText || 'The transfer could not be broadcast.'}
+              : errorText || 'The transfer could not be broadcast.')}
         </Text>
       </View>
       {(success || pending) && (
@@ -1260,6 +1572,8 @@ export function NftDetailScreen({ nft, wallet, auth, selectedNetwork, onDone }: 
       setResult(
         await submitNftTransfer({
           mnemonic: wallet.mnemonic,
+          derivationType: wallet.derivationType,
+          accountIndex: wallet.accountIndex,
           classId: nft.classId,
           id: nft.id,
           toAddress: recipient,
@@ -1406,9 +1720,9 @@ export function ImportTokenScreen({ selectedNetwork, onDone }: any) {
         name: found.name,
         denom: found.denom,
         decimals: found.decimals,
-        ...(found.kind === 'erc20'
-          ? { erc20Address: found.erc20Address, vm: 'EVM', tag: 'ERC-20', addressModes: ['EVM'] }
-          : { vm: 'Native', tag: 'Imported', addressModes: ['Native'] }),
+        vm: 'Native',
+        tag: 'Imported',
+        addressModes: ['Native'],
         balance: '0',
         priceLabel: 'No price',
         usdValue: '$0.00',
@@ -1453,8 +1767,7 @@ export function ImportTokenScreen({ selectedNetwork, onDone }: any) {
       ) : (
         <>
           <Text style={{ color: colors.subtle, fontSize: 13, lineHeight: 19, marginBottom: 14 }}>
-            Native tokens you receive are detected automatically. Enter a native denom (e.g.
-            "qusdt") or a 0x contract address for an EVM-lane token.
+            Native tokens you receive are detected automatically. Enter a native denom (for example, "qusdt").
           </Text>
           <Card>
             <TextInput
@@ -1465,7 +1778,7 @@ export function ImportTokenScreen({ selectedNetwork, onDone }: any) {
                 setFound(null);
                 setError('');
               }}
-              placeholder="Denom or 0x contract address"
+              placeholder="Native denom"
               placeholderTextColor={colors.faint}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1488,16 +1801,15 @@ export function ImportTokenScreen({ selectedNetwork, onDone }: any) {
                   first
                   leading={<TokenIcon symbol={found.symbol} />}
                   title={found.symbol}
-                  titleRight={found.kind === 'erc20' ? <Pill label="ERC-20" /> : undefined}
                   sub={found.name}
                 />
                 <View style={{ paddingHorizontal: spacing.cardPad }}>
                   <KeyValue
-                    label={found.kind === 'erc20' ? 'Contract' : 'Denom'}
-                    value={found.kind === 'erc20' ? shortAddress(found.erc20Address, 10, 8) : found.denom}
+                    label="Denom"
+                    value={found.denom}
                     mono
                   />
-                  <KeyValue label="Lane" value={found.kind === 'erc20' ? 'EVM' : 'Native'} />
+                  <KeyValue label="Lane" value="Native" />
                   <KeyValue label="Decimals" value={String(found.decimals)} />
                 </View>
               </Card>
@@ -1511,18 +1823,16 @@ export function ImportTokenScreen({ selectedNetwork, onDone }: any) {
 
 export function ReceiveSheet({ visible, onClose, wallet, token }: any) {
   const { colors } = useTheme();
-  const [mode, setMode] = useState('native');
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (visible) {
       setCopied(false);
-      setMode('native');
     }
   }, [visible]);
 
-  const address = wallet.accounts[mode].address;
-  const label = mode === 'native' ? 'Native' : mode.toUpperCase();
+  const address = wallet.accounts.native.address;
 
   const copyAddress = async () => {
     await Clipboard.setStringAsync(address);
@@ -1544,46 +1854,8 @@ export function ReceiveSheet({ visible, onClose, wallet, token }: any) {
         </IconBtn>
       </View>
 
-      <View
-        style={{
-          backgroundColor: colors.surface,
-          borderColor: colors.border,
-          borderRadius: spacing.radiusSm,
-          borderWidth: 1,
-          flexDirection: 'row',
-          marginBottom: 18,
-          padding: 4,
-        }}
-      >
-        {['native', 'evm', 'svm'].map((item) => (
-          <Pressable
-            key={item}
-            onPress={() => setMode(item)}
-            style={{
-              alignItems: 'center',
-              backgroundColor: mode === item ? colors.card : 'transparent',
-              borderRadius: spacing.radiusSm - 4,
-              flex: 1,
-              paddingVertical: 9,
-            }}
-          >
-            <Text
-              style={{
-                color: mode === item ? colors.text : colors.subtle,
-                fontFamily: fonts.mono,
-                fontSize: 11,
-                letterSpacing: 1,
-                textTransform: 'uppercase',
-              }}
-            >
-              {item === 'native' ? 'Native' : item.toUpperCase()}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-
       <View style={{ alignItems: 'center' }}>
-        <Eyebrow style={{ marginBottom: 14 }}>{`QoreChain ${label} address`}</Eyebrow>
+        <Eyebrow style={{ marginBottom: 14 }}>QoreChain Native address</Eyebrow>
         <View style={{ backgroundColor: '#FFFFFF', borderRadius: 18, padding: 14 }}>
           <QRCode value={address} size={188} backgroundColor="#FFFFFF" color="#111008" />
         </View>
@@ -1600,22 +1872,10 @@ export function ReceiveSheet({ visible, onClose, wallet, token }: any) {
         >
           {address}
         </Text>
-        <Text
-          style={{
-            color: colors.subtle,
-            fontSize: 12,
-            lineHeight: 17,
-            marginTop: 10,
-            textAlign: 'center',
-          }}
-        >
-          QOR uses one balance across QoreChain address views. Share the format the sender's wallet
-          supports.
-        </Text>
       </View>
 
       <View style={{ marginTop: 18 }}>
-        <Button label={copied ? 'Copied!' : 'Copy address'} onPress={copyAddress} />
+        <Button label={copied ? t('Copied!') : t('Copy address')} onPress={copyAddress} />
       </View>
     </Sheet>
   );

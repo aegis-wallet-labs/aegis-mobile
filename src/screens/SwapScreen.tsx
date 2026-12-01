@@ -1,25 +1,29 @@
+import { formatUnits } from '@qorechain/sdk';
 import * as Clipboard from 'expo-clipboard';
 import { ArrowDown, CheckCircle2, ChevronDown, SlidersHorizontal, XCircle } from 'lucide-react-native';
 import { useEffect, useMemo, useState } from 'react';
 import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { recordLocalTx, updateLocalTx } from '../walletStorage';
+import { useNav } from '../nav';
+import { ApprovedSwapScreen } from './ApprovedSwapScreen';
 import { useWalletAssets } from '../hooks';
 import { useI18n } from '../i18n';
 import { useRemoteConfig } from '../remoteConfig';
 import {
-  composeAmmSwap,
+  fetchSwapAssets,
   composeBridgeWithdraw,
   composeIbcTransfer,
   computeSwapFee,
+  grossUpSwapInput,
   fetchAmmRouteStatus,
   fetchBridgeChains,
   fetchBridgeRouteStatus,
   shortAddress,
-  submitAmmSwap,
   submitBridgeTransfer,
   symbolForDenom,
+  transactionFeeReserve,
 } from '../qoreWallet';
 import { formatAmountDisplay } from '../format';
-import { recordLocalTx, updateLocalTx } from '../walletStorage';
 import { useTheme } from '../ThemeContext';
 import { fonts, spacing } from '../theme';
 import {
@@ -40,17 +44,13 @@ import {
 } from '../ui';
 import { AuthGateModal } from './AuthScreens';
 import { ContactPickerSheet } from './ContactsScreens';
+import { StakeDashboard } from './StakingScreen';
 
 const formatBps = (bps: number) => `${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 1)}%`;
 
-/** quote amounts arrive in base units (6 decimals) */
-const displayBaseAmount = (raw: any) => {
-  const value = Number(String(raw ?? '')) / 1e6;
-  return Number.isFinite(value) ? value : null;
-};
-
-const formatEditableAmount = (value: number) =>
-  Number.isFinite(value) ? String(Number(value.toFixed(6))) : '';
+function displayBaseAmount(raw, decimals: number) {
+  return Number.isInteger(decimals) && decimals >= 0 && raw != null && /^\d+$/.test(String(raw)) ? formatUnits(String(raw), decimals) : null;
+}
 
 // Bridge ships later — flip this to show the Swap/Bridge tabs again. All the
 // bridge code below stays wired and remote-gated (CONFIG_BRIDGE_ENABLED).
@@ -111,13 +111,15 @@ function validateDestinationAddress(chain: any, address: string) {
 
 export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   const { colors } = useTheme();
-  const { bridgeEnabled, swapEnabled, swapFeeBps, treasuryAddress } = useRemoteConfig();
+  const nav = useNav();
+  const { bridgeEnabled, testnetSwapEnabled, swapFeeBps, treasuryAddress } = useRemoteConfig();
   const { t } = useI18n();
+  const swapEnabled = selectedNetwork === 'testnet' && testnetSwapEnabled;
   const swapGlow = useFocusGlow();
   const receiveGlow = useFocusGlow();
   const bridgeAmountGlow = useFocusGlow();
   const bridgeDestGlow = useFocusGlow();
-  const [mode, setMode] = useState<'swap' | 'bridge'>('swap');
+  const [mode, setMode] = useState<'swap' | 'stake' | 'bridge'>('swap');
   const [feeOpen, setFeeOpen] = useState(false);
   const [amount, setAmount] = useState('');
   const [receiveAmount, setReceiveAmount] = useState('');
@@ -129,7 +131,6 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   const [poolId] = useState('1');
   const [slippageBps, setSlippageBps] = useState(100);
   const [preview, setPreview] = useState<any>(null);
-  const [result, setResult] = useState<any>(null);
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
@@ -155,6 +156,13 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   // Live quote for the "To" field while typing (debounced). null = idle,
   // {pending} = fetching, {available, out, poolId, detail} = resolved.
   const [liveQuote, setLiveQuote] = useState<any>(null);
+  const [networkFeeQor, setNetworkFeeQor] = useState('0.2');
+
+  useEffect(() => {
+    let active = true;
+    transactionFeeReserve(wallet, selectedNetwork, 900000).then((value) => { if (active) setNetworkFeeQor(value); }).catch(() => {});
+    return () => { active = false; };
+  }, [wallet.mnemonic, wallet.derivationType, wallet.accountIndex, selectedNetwork]);
 
   // "Swap" from a token detail screen lands here with that token preselected.
   useEffect(() => {
@@ -201,17 +209,33 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
     return next;
   }, [walletTokens]);
 
-  const balanceIn = balances[denomIn] ?? '0';
-  const symbolIn = symbolForDenom(denomIn);
-  const symbolOut = denomOut ? symbolForDenom(denomOut) : '';
-
-  // Default the "To" side to the first other token the wallet tracks; stays
-  // empty until a second token exists on-chain (auto-discovery adds it).
+  const [poolAssets, setPoolAssets] = useState<any[]>([]);
   useEffect(() => {
-    if (denomOut && denomOut !== denomIn) return;
-    const counter = walletTokens.find((token: any) => token.denom && token.denom !== denomIn);
-    setDenomOut(counter ? counter.denom : null);
-  }, [walletTokens, denomIn, denomOut]);
+    let active = true;
+    setPoolAssets([]);
+    if (swapEnabled) fetchSwapAssets(selectedNetwork).then(assets => {
+      if (active) setPoolAssets(assets);
+    }).catch(() => { if (active) setError('Unable to load Diana pools.'); });
+    return () => { active = false; };
+  }, [selectedNetwork, swapEnabled, refreshKey]);
+
+  const swapTokens = useMemo(() => poolAssets.map(token => ({
+    ...token, balance: balances[token.denom] ?? '0',
+  })), [poolAssets, balances]);
+  const tokenIn = swapTokens.find(token => token.denom === denomIn);
+  const tokenOut = swapTokens.find(token => token.denom === denomOut);
+  const inputDecimals = tokenIn?.decimals;
+  const outputDecimals = tokenOut?.decimals;
+  const balanceIn = balances[denomIn] ?? '0';
+  const symbolIn = tokenIn?.symbol ?? symbolForDenom(denomIn);
+  const symbolOut = tokenOut?.symbol ?? '';
+
+  useEffect(() => {
+    if (denomOut !== denomIn && tokenOut) return;
+    const candidates = swapTokens.filter(token => token.denom !== denomIn);
+    const counter = candidates.find(token => token.denom === 'uqor') ?? candidates.find(token => token.symbol === 'fUSD') ?? candidates[0];
+    setDenomOut(counter?.denom ?? null);
+  }, [swapTokens, denomIn, denomOut, tokenOut]);
 
   // Either amount field can be the source: exact-in fills "To"; exact-out
   // calculates the required "From" amount. Only the SOURCE side is a
@@ -219,8 +243,10 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   // (that caused a duplicate fetch + loading flicker after every quote).
   const sourceAmount = quoteSide === 'in' ? amount : receiveAmount;
   useEffect(() => {
+    if (quoteSide === 'in') setReceiveAmount('');
+    else setAmount('');
     const parsed = Number.parseFloat(sourceAmount || '0');
-    if (!swapEnabled || !denomOut || !Number.isFinite(parsed) || parsed <= 0) {
+    if (!swapEnabled || inputDecimals == null || outputDecimals == null || !denomOut || !Number.isFinite(parsed) || parsed <= 0) {
       setLiveQuote(null);
       return;
     }
@@ -228,13 +254,14 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
     setLiveQuote({ pending: true });
     const timer = setTimeout(async () => {
       try {
-        const fee = computeSwapFee(sourceAmount, swapFeeBps, treasuryAddress);
+        const netAmount = quoteSide === 'in' ? computeSwapFee(sourceAmount, swapFeeBps, treasuryAddress, inputDecimals).netAmount : '0';
         const route = await fetchAmmRouteStatus({
           networkKey: selectedNetwork,
           poolId,
           denomIn,
           denomOut,
-          amountIn: quoteSide === 'in' ? fee.netAmount : '0',
+          inputDecimals, outputDecimals,
+          amountIn: netAmount,
           amountOut: quoteSide === 'out' ? sourceAmount : '0',
           mode: quoteSide === 'in' ? 'exact-in' : 'exact-out',
         });
@@ -242,23 +269,23 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
         const quotedBase = quoteSide === 'in'
           ? route.quote?.amount_out ?? route.quote?.amountOut
           : route.quote?.amount_in ?? route.quote?.amountIn;
-        const quotedValue = displayBaseAmount(quotedBase);
+        const quotedValue = displayBaseAmount(quotedBase, quoteSide === 'in' ? outputDecimals : inputDecimals);
         if (route.available && quotedValue != null) {
-          if (quoteSide === 'in') setReceiveAmount(formatEditableAmount(quotedValue));
-          else setAmount(formatEditableAmount(quotedValue));
+          if (quoteSide === 'in') setReceiveAmount(quotedValue);
+          else setAmount(grossUpSwapInput(quotedValue, swapFeeBps, treasuryAddress, inputDecimals));
           setLiveQuote({ available: true, poolId: route.poolId, detail: route.detail });
         } else {
           setLiveQuote({ available: false, detail: route.detail });
         }
       } catch {
-        if (active) setLiveQuote({ available: false });
+        if (active) setLiveQuote({ available: false, detail: 'Unable to quote this amount.' });
       }
     }, 450);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [sourceAmount, denomIn, denomOut, quoteSide, swapEnabled, swapFeeBps, treasuryAddress, selectedNetwork, poolId]);
+  }, [inputDecimals, outputDecimals, sourceAmount, denomIn, denomOut, quoteSide, swapEnabled, swapFeeBps, treasuryAddress, selectedNetwork, poolId]);
 
   const amountNumber = Number.parseFloat(amount || '0');
   const insufficient = Number.isFinite(amountNumber) && amountNumber > Number.parseFloat(balanceIn || '0');
@@ -266,12 +293,22 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
 
   // Wallet fee: deducted from the input, paid to the treasury atomically with
   // the swap. The quote is fetched for the net amount so numbers stay honest.
-  const swapFee = computeSwapFee(amount || '0', swapFeeBps, treasuryAddress);
-  const networkFeeQor = 0.09; // 900k gas floor Ã— 0.1uqor — refined at broadcast
+  const swapFee = useMemo(() => {
+    try { return computeSwapFee(amount || '0', swapFeeBps, treasuryAddress, inputDecimals); }
+    catch { return { feeAmount: '0', netAmount: amount || '0', applied: false, configError: true }; }
+  }, [inputDecimals, amount, swapFeeBps, treasuryAddress]);
+  const reserveNumber = Number.parseFloat(networkFeeQor || '0');
+  const qorBalance = Number.parseFloat(balances.uqor || '0');
+  const feeReserveInsufficient = amountValid && (denomIn === 'uqor'
+    ? amountNumber + reserveNumber > Number.parseFloat(balanceIn || '0')
+    : qorBalance < reserveNumber);
+  const maxSwapAmount = denomIn === 'uqor'
+    ? Math.max(0, Number.parseFloat(balanceIn || '0') - reserveNumber).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')
+    : balanceIn;
 
   // Expected output from the on-chain quote; minimum received derives from slippage.
   const quoteOutBase = preview?.routeStatus?.quote?.amount_out ?? preview?.routeStatus?.quote?.amountOut;
-  const expectedOut = displayBaseAmount(quoteOutBase);
+  const expectedOut = displayBaseAmount(quoteOutBase, outputDecimals);
   const minOutBase = useMemo(() => {
     try {
       if (!quoteOutBase) return null;
@@ -280,7 +317,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       return null;
     }
   }, [quoteOutBase, slippageBps]);
-  const minReceived = displayBaseAmount(minOutBase);
+  const minReceived = displayBaseAmount(minOutBase, outputDecimals);
 
   const bridgeChainOptions = bridgeChains;
   const selectedBridgeChain =
@@ -298,14 +335,24 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
 
   const compose = async () => {
     setError('');
-    setResult(null);
     setSubmitError('');
+    if (!swapEnabled || !tokenIn || !tokenOut) return;
     if (!amountValid) {
       setError(t('Enter an amount to swap.'));
       return;
     }
     if (insufficient) {
       setError(`Insufficient ${symbolIn} balance. Available: ${balanceIn} ${symbolIn}.`);
+      return;
+    }
+    if (swapFee.configError) {
+      setError('Swap fee configuration is unavailable.');
+      return;
+    }
+    if (feeReserveInsufficient) {
+      setError(denomIn === 'uqor'
+        ? `Reserve ${networkFeeQor} QOR for network fees. Available to swap: ${maxSwapAmount} QOR.`
+        : `At least ${networkFeeQor} QOR is required for network fees.`);
       return;
     }
     setSubmitting(true);
@@ -316,19 +363,11 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
         denomIn,
         denomOut,
         amountIn: swapFee.netAmount,
+        inputDecimals, outputDecimals,
       });
-      setPreview({
-        ...composeAmmSwap({
-          sender: wallet.accounts.native.address,
-          poolId,
-          amountIn: amount,
-          denomIn,
-          denomOut,
-          minOut: '1',
-          networkKey: selectedNetwork,
-        }),
-        routeStatus,
-      });
+      if (!routeStatus.available) throw new Error(routeStatus.detail);
+      setPreview({ routeStatus, amount, denomIn, denomOut, selectedNetwork, walletAddress: wallet.accounts.native.address,
+        feeBps: swapFeeBps, treasuryAddress });
       setPreviewOpen(true);
     } catch (caught: any) {
       setPreview(null);
@@ -339,51 +378,24 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   };
 
   const submitSwap = async () => {
-    setSubmitError('');
-    setResult(null);
-    setSubmitting(true);
-    // Track locally so the swap appears in Activity as pending → success/failed
-    // even if it fails at broadcast (and so never reaches on-chain history).
-    const localId = `local_${Date.now()}`;
-    const nativeAddress = wallet.accounts?.native?.address;
-    recordLocalTx(selectedNetwork, nativeAddress, {
-      id: localId,
-      kind: 'swap',
-      title: 'Swap',
-      symbol: symbolForDenom(denomIn),
-      amount,
-      status: 'Pending',
-    }).catch(() => {});
-    try {
-      const swapResult = await submitAmmSwap({
-        mnemonic: wallet.mnemonic,
-        amountIn: amount,
-        denomIn,
-        denomOut,
-        minOut: minOutBase || '1',
-        poolId: preview?.routeStatus?.poolId || poolId,
-        networkKey: selectedNetwork,
-        feeBps: swapFeeBps,
-        treasuryAddress,
-      });
-      setResult(swapResult);
-      setRefreshKey((key) => key + 1);
-      updateLocalTx(selectedNetwork, nativeAddress, localId, {
-        status: 'Success',
-        hash: swapResult?.txHash,
-        explorerUrl: swapResult?.explorerUrl,
-      }).catch(() => {});
-    } catch (caught: any) {
-      setSubmitError(caught?.message || String(caught));
-      updateLocalTx(selectedNetwork, nativeAddress, localId, { status: 'Failed' }).catch(() => {});
-    } finally {
-      setSubmitting(false);
+    if (!swapEnabled || !minOutBase || minOutBase === '0' || preview?.amount !== amount ||
+        preview?.denomIn !== denomIn || preview?.denomOut !== denomOut || preview?.selectedNetwork !== selectedNetwork ||
+        preview?.walletAddress !== wallet.accounts.native.address || preview?.feeBps !== swapFeeBps ||
+        preview?.treasuryAddress !== treasuryAddress) {
+      setSubmitError('Review a fresh Diana swap quote.');
+      return;
     }
+    const params = { mnemonic: wallet.mnemonic, derivationType: wallet.derivationType, accountIndex: wallet.accountIndex,
+      amountIn: amount, denomIn, denomOut, minOut: minOutBase, inputDecimals, poolId: preview.routeStatus.poolId,
+      networkKey: selectedNetwork, feeBps: swapFeeBps, treasuryAddress };
+    closePreview();
+    nav.push(<ApprovedSwapScreen params={params} address={wallet.accounts.native.address}
+      inputSymbol={symbolIn} outputSymbol={symbolOut} minimum={minReceived} fee={swapFee}
+      onSettled={() => setRefreshKey(key => key + 1)} />);
   };
 
   const closePreview = () => {
     setPreviewOpen(false);
-    setResult(null);
     setSubmitError('');
     setPreview(null);
     setFeeOpen(false);
@@ -421,7 +433,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       const routeStatus = await fetchBridgeRouteStatus({ networkKey: selectedNetwork, destinationChain: selectedBridgeChain.chainId });
       const chain = routeStatus.chain || selectedBridgeChain;
       const previewMessage = routeStatus.mode === 'ibc' && chain?.ibcChannelId
-        ? composeIbcTransfer({ sender: wallet.accounts.native.address, receiver: bridgeDestinationAddress, sourceChannel: chain.ibcChannelId, sourcePort: chain.ibcPortId || 'transfer', denom: bridgeAsset, amount: bridgeAmount, memo: 'Aegis AI Wallet IBC transfer' })
+        ? composeIbcTransfer({ sender: wallet.accounts.native.address, receiver: bridgeDestinationAddress, sourceChannel: chain.ibcChannelId, sourcePort: chain.ibcPortId || 'transfer', denom: bridgeAsset, amount: bridgeAmount, memo: '' })
         : composeBridgeWithdraw({ sender: wallet.accounts.native.address, destinationChain: chain?.chainId || selectedBridgeChain.chainId, destinationAddress: bridgeDestinationAddress, asset: bridgeAsset, amount: bridgeAmount, networkKey: selectedNetwork });
       setBridgePreview({ ...previewMessage, routeStatus, chain });
       setBridgePreviewOpen(true);
@@ -449,7 +461,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       status: 'Pending',
     }).catch(() => {});
     try {
-      const transferResult = await submitBridgeTransfer({ mnemonic: wallet.mnemonic, amount: bridgeAmount, asset: bridgeAsset, destinationChain: bridgePreview?.chain?.chainId || selectedBridgeChain.chainId, destinationAddress: bridgeDestinationAddress, networkKey: selectedNetwork, routeStatus: bridgePreview?.routeStatus });
+      const transferResult = await submitBridgeTransfer({ mnemonic: wallet.mnemonic, derivationType: wallet.derivationType, accountIndex: wallet.accountIndex, amount: bridgeAmount, asset: bridgeAsset, destinationChain: bridgePreview?.chain?.chainId || selectedBridgeChain.chainId, destinationAddress: bridgeDestinationAddress, networkKey: selectedNetwork, routeStatus: bridgePreview?.routeStatus });
       setBridgeResult(transferResult);
       setRefreshKey((key) => key + 1);
       updateLocalTx(selectedNetwork, nativeAddress, localId, {
@@ -464,11 +476,6 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       setSubmitting(false);
     }
   };
-
-  // Any native QoreChain token the wallet tracks (defaults + imported +
-  // auto-discovered) is selectable; the pool lookup decides per pair whether
-  // a swap is actually possible.
-  const swapTokens = walletTokens.filter((token: any) => token.vm === 'Native' || !token.vm);
 
   const selectToken = (side: 'in' | 'out' | 'bridge', denom: string) => {
     if (side === 'bridge') {
@@ -509,7 +516,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
         }}
       >
         <View style={{ width: 42 }} />
-        <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 18 }}>{mode === 'swap' ? 'Swap' : 'Bridge'}</Text>
+        <Text style={{ color: colors.text, fontFamily: fonts.displaySemi, fontSize: 18 }}>{mode === 'swap' ? 'Swap' : mode === 'stake' ? 'Stake' : 'Bridge'}</Text>
         {mode === 'swap' ? (
           <Pressable
             onPress={() => setSlippageOpen(true)}
@@ -532,16 +539,14 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
         )}
       </View>
 
-      {BRIDGE_TAB_ENABLED && (
-        <View style={{ paddingBottom: 8, paddingHorizontal: spacing.screen }}>
-          <ModeTabs mode={mode} onChange={(next: 'swap' | 'bridge') => { setMode(next); setError(''); setBridgeError(''); }} />
+      <View style={{ paddingBottom: 8, paddingHorizontal: spacing.screen }}>
+          <ModeTabs mode={mode} onChange={(next) => { setMode(next); setError(''); setBridgeError(''); }} />
           {mode === 'bridge' && (
             <Text style={{ color: colors.subtle, fontSize: 12, lineHeight: 17, marginTop: 8, paddingHorizontal: 2 }}>
               Moves assets from QoreChain to another network. Bridging in starts on the source chain.
             </Text>
           )}
-        </View>
-      )}
+      </View>
 
       {mode === 'swap' ? (
         <>
@@ -559,7 +564,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
               <Pressable
                 onPress={() => {
                   setQuoteSide('in');
-                  setAmount(balanceIn);
+                  setAmount(maxSwapAmount);
                   setReceiveAmount('');
                   setPreview(null);
                 }}
@@ -657,9 +662,9 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
                 keyboardType="decimal-pad"
               />
             </View>
-            {!!liveQuote && !liveQuote.pending && !liveQuote.available && amountValid && (
+            {!!liveQuote && !liveQuote.pending && !liveQuote.available && !!sourceAmount && (
               <Text style={{ color: colors.faint, fontSize: 11.5, marginTop: 8, textAlign: 'right' }}>
-                {t('No live pool for this pair yet')}
+                {liveQuote.detail}
               </Text>
             )}
           </View>
@@ -699,9 +704,9 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
           </View>
         )}
 
-        {!swapEnabled && (
+        {(!swapEnabled) && (
           <View style={{ marginTop: 14 }}>
-            <Notice text="Swaps are temporarily disabled." />
+            <Notice text={selectedNetwork === 'testnet' ? 'Diana swaps are temporarily disabled.' : 'Switch to Diana testnet to swap.'} />
           </View>
         )}
 
@@ -725,11 +730,13 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
                     : t('Review swap')
             }
             onPress={compose}
-            disabled={!swapEnabled || !denomOut || submitting || insufficient || !amountValid}
+            disabled={!swapEnabled || !liveQuote?.available || swapFee.configError || !denomOut || submitting || insufficient || feeReserveInsufficient || !amountValid}
             loading={submitting && !previewOpen}
           />
         </View>
         </>
+      ) : mode === 'stake' ? (
+        <StakeDashboard wallet={wallet} auth={auth} selectedNetwork={selectedNetwork} />
       ) : (
         <Screen>
           <Card pad={false} style={bridgeAmountGlow.style}>
@@ -765,26 +772,6 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
                 <ChainPickerPill chain={selectedBridgeChain} onPress={() => setBridgeSelectOpen(true)} />
                 <TextInput style={[{ backgroundColor: colors.surface, borderColor: bridgeDestinationError && bridgeDestinationAddress ? colors.negative : colors.border, borderRadius: spacing.radiusSm, borderWidth: 1, color: colors.text, fontFamily: fonts.monoRegular, fontSize: 13, marginTop: 12, paddingHorizontal: 14, paddingVertical: 12 }, !bridgeDestinationError && bridgeDestGlow.style]} {...bridgeDestGlow.inputProps} value={bridgeDestinationAddress} onChangeText={(next) => { setBridgeDestinationAddress(next); setBridgePreview(null); setBridgeError(''); }} placeholder={`Your address on ${selectedBridgeChain?.name || 'the destination chain'}`} placeholderTextColor={colors.faint} autoCapitalize="none" autoCorrect={false} />
                 <View style={{ alignItems: 'center', flexDirection: 'row', gap: 8, marginTop: 10 }}>
-                  {selectedBridgeChain?.chainType !== 'ibc' && (
-                    <Pressable
-                      onPress={() => {
-                        setBridgeDestinationAddress(wallet.accounts.evm.address);
-                        setBridgePreview(null);
-                        setBridgeError('');
-                      }}
-                      style={({ pressed }) => ({
-                        backgroundColor: colors.accentSoft,
-                        borderRadius: 8,
-                        opacity: pressed ? 0.7 : 1,
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                      })}
-                    >
-                      <Text style={{ color: colors.accent, fontFamily: fonts.mono, fontSize: 10.5, letterSpacing: 0.8 }}>
-                        USE MY EVM ADDRESS
-                      </Text>
-                    </Pressable>
-                  )}
                   <Pressable
                     onPress={() => setBridgeContactsOpen(true)}
                     style={({ pressed }) => ({
@@ -831,16 +818,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       )}
 
       <Sheet visible={previewOpen} onClose={closePreview}>
-        {result ? (
-          <SwapResultView
-            success
-            title={t('Swap submitted')}
-            body={`Swapping ${amount} ${symbolIn} for ${symbolOut}.`}
-            txHash={result.txHash}
-            explorerUrl={result.explorerUrl}
-            onClose={closePreview}
-          />
-        ) : submitError ? (
+        {submitError ? (
           <SwapResultView
             success={false}
             title={t('Swap failed')}
@@ -857,23 +835,18 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
                   <KeyValue first label={t('You pay')} value={`${amount || '0'} ${symbolIn}`} />
                   <KeyValue
                     label={t('You receive')}
-                    value={expectedOut ? `â‰ˆ ${expectedOut.toFixed(4)} ${symbolOut}` : symbolOut}
+                    value={expectedOut ? `≈ ${expectedOut} ${symbolOut}` : symbolOut}
                   />
                   {minReceived !== null && (
-                    <KeyValue label={t('Minimum received')} value={`${minReceived.toFixed(4)} ${symbolOut}`} />
+                    <KeyValue label={t('Minimum received')} value={`${minReceived} ${symbolOut}`} />
                   )}
                   <KeyValue label={t('Slippage')} value={formatBps(slippageBps)} />
                   <KeyValue
                     label="Fee"
                     selectable={false}
-                    value={
-                      <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>
-                        {swapFee.applied
-                          ? `${swapFee.feeAmount} ${symbolIn} + ~${networkFeeQor} QOR `
-                          : `~${networkFeeQor} QOR `}
-                        <Text style={{ color: colors.accent, fontSize: 11 }}>{feeOpen ? 'â–²' : 'â–¼'}</Text>
-                      </Text>
-                    }
+                    value={swapFee.applied
+                      ? `${swapFee.feeAmount} ${symbolIn} + ~${networkFeeQor} QOR`
+                      : `~${networkFeeQor} QOR`}
                     onPress={() => setFeeOpen((open) => !open)}
                   />
                   {feeOpen && (
@@ -892,6 +865,11 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
                           value={`${swapFee.feeAmount} ${symbolIn}`}
                         />
                       )}
+                      <KeyValue
+                        first={false}
+                        label="Amount swapped"
+                        value={`${swapFee.netAmount} ${symbolIn}`}
+                      />
                       <KeyValue
                         first={!swapFee.applied}
                         label="Network fee (est.)"
@@ -921,7 +899,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
               <Button
                 label={submitting ? t('Submitting…') : t('Confirm swap')}
                 onPress={() => setAuthOpen(true)}
-                disabled={submitting || !preview?.routeStatus?.available}
+                disabled={!swapEnabled || submitting || !minOutBase || minOutBase === '0' || !preview?.routeStatus?.available}
                 loading={submitting}
               />
               <Button label="Cancel" variant="secondary" onPress={closePreview} />
@@ -958,7 +936,7 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
       <TokenSelectSheet
         visible={!!tokenSelectFor}
         onClose={() => setTokenSelectFor(null)}
-        tokens={swapTokens}
+        tokens={tokenSelectFor === 'bridge' ? walletTokens : swapTokens}
         onSelect={(token) => selectToken(tokenSelectFor as 'in' | 'out' | 'bridge', token.denom)}
       />
 
@@ -997,15 +975,16 @@ export function SwapScreen({ wallet, auth, selectedNetwork, prefill }: any) {
   );
 }
 
-function ModeTabs({ mode, onChange }: { mode: 'swap' | 'bridge'; onChange: (mode: 'swap' | 'bridge') => void }) {
+function ModeTabs({ mode, onChange }: { mode: 'swap' | 'stake' | 'bridge'; onChange: (mode: 'swap' | 'stake' | 'bridge') => void }) {
   const { colors } = useTheme();
+  const tabs = BRIDGE_TAB_ENABLED ? (['swap', 'stake', 'bridge'] as const) : (['swap', 'stake'] as const);
   return (
     <View style={{ backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, flexDirection: 'row', padding: 3 }}>
-      {(['swap', 'bridge'] as const).map((item) => {
+      {tabs.map((item) => {
         const active = mode === item;
         return (
           <Pressable key={item} onPress={() => onChange(item)} style={({ pressed }) => ({ alignItems: 'center', backgroundColor: active ? colors.card : pressed ? colors.cardPressed : 'transparent', borderRadius: 8, flex: 1, paddingVertical: 9 })}>
-            <Text style={{ color: active ? colors.text : colors.subtle, fontFamily: active ? fonts.displaySemi : fonts.display, fontSize: 13 }}>{item === 'swap' ? 'Swap' : 'Bridge'}</Text>
+            <Text style={{ color: active ? colors.text : colors.subtle, fontFamily: active ? fonts.displaySemi : fonts.display, fontSize: 13 }}>{item === 'swap' ? 'Swap' : item === 'stake' ? 'Stake' : 'Bridge'}</Text>
           </Pressable>
         );
       })}
@@ -1164,6 +1143,7 @@ function SlippageSheet({ visible, onClose, slippageBps, onChange }: any) {
 
 function SwapResultView({ success, title, body, txHash, explorerUrl, onRetry, onClose }: any) {
   const { colors } = useTheme();
+  const { t } = useI18n();
   const [copied, setCopied] = useState('');
   const copy = async (label: string, value: string) => {
     await Clipboard.setStringAsync(value);
@@ -1187,7 +1167,7 @@ function SwapResultView({ success, title, body, txHash, explorerUrl, onRetry, on
         {!!txHash && (
           <Pressable onPress={() => copy('hash', txHash)} style={({ pressed }) => [{ marginTop: 10 }, pressed && { opacity: 0.7 }]}>
             <Text style={{ color: colors.accent, fontFamily: fonts.monoRegular, fontSize: 12 }}>
-              {copied === 'hash' ? 'Copied' : shortAddress(txHash, 12, 10)}
+              {copied === 'hash' ? t('Copied!') : shortAddress(txHash, 12, 10)}
             </Text>
           </Pressable>
         )}
@@ -1195,7 +1175,7 @@ function SwapResultView({ success, title, body, txHash, explorerUrl, onRetry, on
       <View style={{ gap: 10 }}>
         {!!explorerUrl && (
           <Button
-            label={copied === 'explorer' ? 'Link copied' : 'Copy explorer link'}
+            label={copied === 'explorer' ? t('Link copied') : t('Copy explorer link')}
             variant="secondary"
             onPress={() => copy('explorer', explorerUrl)}
           />

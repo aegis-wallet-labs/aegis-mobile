@@ -5,7 +5,19 @@ const WALLETS_KEY = 'aegis.qore.wallets.v1';
 const ACTIVE_WALLET_KEY = 'aegis.qore.activewallet.v1';
 const NETWORK_KEY = 'aegis.qore.network.v1';
 
-export const MAX_WALLETS = 10;
+export const MAX_ACCOUNTS = 10;
+/** @deprecated UI copy should call these accounts; kept for older imports. */
+export const MAX_WALLETS = MAX_ACCOUNTS;
+export const DEFAULT_WALLET_DERIVATION = 'unified';
+
+export function normalizeWalletDerivation(value) {
+  return value === 'native118' ? 'native118' : DEFAULT_WALLET_DERIVATION;
+}
+
+function normalizeAccountIndex(value) {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
 
 // ── Price history (24h trend) ────────────────────────────────────────────────
 // Rolling window of QOR/USD samples. Hourly sampling over 48h stays well under
@@ -48,7 +60,9 @@ export async function getPriceChange24h(networkKey, current) {
 const secureOpts = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
 
 // ── Multi-wallet store ───────────────────────────────────────────────────────
-// [{ id, label, mnemonic, createdAt }] — all wallets share the app passcode.
+// [{ id, label, mnemonic, derivationType, accountIndex, createdAt }] — all
+// wallets share the app passcode. Entries created before derivation metadata
+// existed are normalized to AEGIS's original unified account at index 0.
 
 async function readWalletList() {
   try {
@@ -70,13 +84,32 @@ export async function getWallets() {
   if (list.length === 0) {
     const legacy = await SecureStore.getItemAsync(MNEMONIC_KEY);
     if (legacy) {
-      list = [{ id: `w-${Date.now()}`, label: 'Wallet 1', mnemonic: legacy, createdAt: Date.now() }];
+      list = [{
+        id: `w-${Date.now()}`,
+        label: 'Wallet 1',
+        mnemonic: legacy,
+        derivationType: DEFAULT_WALLET_DERIVATION,
+        accountIndex: 0,
+        createdAt: Date.now(),
+      }];
       await writeWalletList(list);
       await SecureStore.setItemAsync(ACTIVE_WALLET_KEY, list[0].id);
       await SecureStore.deleteItemAsync(MNEMONIC_KEY);
     }
   }
-  return list;
+  let changed = false;
+  const seedIds = new Map();
+  const normalized = list.map((item) => {
+    const derivationType = normalizeWalletDerivation(item.derivationType);
+    const accountIndex = normalizeAccountIndex(item.accountIndex);
+    const seedKey = `${derivationType}|${String(item.mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ')}`;
+    const seedId = item.seedId || seedIds.get(seedKey) || `s-${item.id || Date.now()}`;
+    seedIds.set(seedKey, seedId);
+    if (item.derivationType !== derivationType || item.accountIndex !== accountIndex || item.seedId !== seedId) changed = true;
+    return { ...item, seedId, derivationType, accountIndex };
+  });
+  if (changed) await writeWalletList(normalized);
+  return normalized;
 }
 
 export async function getActiveWalletId() {
@@ -87,28 +120,71 @@ export async function setActiveWalletId(id) {
   await SecureStore.setItemAsync(ACTIVE_WALLET_KEY, String(id));
 }
 
-export async function addWallet({ label, mnemonic, addressPreview }) {
+export async function addWallet({
+  label,
+  mnemonic,
+  addressPreview,
+  derivationType = DEFAULT_WALLET_DERIVATION,
+  accountIndex = 0,
+}) {
   const list = await getWallets();
   if (list.length >= MAX_WALLETS) {
-    throw new Error(`You can hold up to ${MAX_WALLETS} wallets. Delete one to add another.`);
+    throw new Error(`You can hold up to ${MAX_ACCOUNTS} accounts. Delete one to add another.`);
   }
   const normalized = String(mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  if (list.some((item) => item.mnemonic === normalized)) {
-    throw new Error('This wallet is already on this device.');
+  const normalizedDerivation = normalizeWalletDerivation(derivationType);
+  const normalizedIndex = normalizeAccountIndex(accountIndex);
+  if (list.some((item) => (
+    item.mnemonic === normalized
+    && normalizeWalletDerivation(item.derivationType) === normalizedDerivation
+    && normalizeAccountIndex(item.accountIndex) === normalizedIndex
+  ))) {
+    throw new Error('This account is already on this device.');
   }
   const cleanLabel = String(label || '').trim();
   if (cleanLabel && list.some((item) => item.label.toLowerCase() === cleanLabel.toLowerCase())) {
     throw new Error(`You already have a wallet named “${cleanLabel}”. Pick a different name.`);
   }
+  const matchingSeed = list.find((item) => (
+    item.mnemonic === normalized
+    && normalizeWalletDerivation(item.derivationType) === normalizedDerivation
+  ));
   const entry = {
     id: `w-${Date.now()}`,
+    seedId: matchingSeed?.seedId || `s-${Date.now()}`,
     label: cleanLabel || `Wallet ${list.length + 1}`,
     mnemonic: normalized,
+    derivationType: normalizedDerivation,
+    accountIndex: normalizedIndex,
     addressPreview: addressPreview || '',
     createdAt: Date.now(),
   };
   await writeWalletList([...list, entry]);
   return entry;
+}
+
+/** Unique encrypted recovery-phrase groups available for deriving another account. */
+export async function getWalletSeedGroups() {
+  const wallets = await getWallets();
+  const groups = new Map();
+  for (const wallet of wallets) {
+    const seedId = wallet.seedId || `s-${wallet.id}`;
+    const existing = groups.get(seedId);
+    if (existing) {
+      existing.accountIndexes.push(normalizeAccountIndex(wallet.accountIndex));
+      existing.accountLabels.push(wallet.label);
+      continue;
+    }
+    groups.set(seedId, {
+      seedId,
+      mnemonic: wallet.mnemonic,
+      derivationType: normalizeWalletDerivation(wallet.derivationType),
+      accountIndexes: [normalizeAccountIndex(wallet.accountIndex)],
+      accountLabels: [wallet.label],
+      addressPreview: wallet.addressPreview || '',
+    });
+  }
+  return [...groups.values()];
 }
 
 export async function renameWallet(id, label) {
@@ -370,18 +446,32 @@ export async function getLocalTxs(networkKey, address) {
   }
 }
 
-export async function recordLocalTx(networkKey, address, tx) {
-  const list = await getLocalTxs(networkKey, address);
-  const next = [{ at: Date.now(), ...tx }, ...list.filter((item) => item.id !== tx.id)].slice(0, MAX_LOCAL_TX);
-  await SecureStore.setItemAsync(localTxKey(networkKey, address), JSON.stringify(next));
-  emitLocalTxs({ status: tx?.status });
-  return next;
+// Recording, accepting and settling a transaction all update the same stored list.
+const localTxWrites = new Map<string, Promise<any>>();
+function writeLocalTxs(networkKey, address, status, change) {
+  const key = localTxKey(networkKey, address);
+  const write = (localTxWrites.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
+    const list = await getLocalTxs(networkKey, address);
+    const next = change(list);
+    if (next !== list) {
+      await SecureStore.setItemAsync(key, JSON.stringify(next));
+      emitLocalTxs({ status });
+    }
+    return next;
+  });
+  localTxWrites.set(key, write);
+  return write.finally(() => { if (localTxWrites.get(key) === write) localTxWrites.delete(key); });
 }
 
-export async function updateLocalTx(networkKey, address, id, patch) {
-  const list = await getLocalTxs(networkKey, address);
-  const next = list.map((item) => (item.id === id ? { ...item, ...patch } : item));
-  await SecureStore.setItemAsync(localTxKey(networkKey, address), JSON.stringify(next));
-  emitLocalTxs({ status: patch?.status });
-  return next;
+export function recordLocalTx(networkKey, address, tx) {
+  return writeLocalTxs(networkKey, address, tx.status, list =>
+    [{ at: Date.now(), ...tx }, ...list.filter(item => item.id !== tx.id)].slice(0, MAX_LOCAL_TX));
+}
+
+export function updateLocalTx(networkKey, address, id, patch) {
+  return writeLocalTxs(networkKey, address, patch.status, list => {
+    const current = list.find(item => item.id === id);
+    if (!current || Object.keys(patch).every(key => current[key] === patch[key])) return list;
+    return list.map(item => item.id === id ? { ...item, ...patch } : item);
+  });
 }
