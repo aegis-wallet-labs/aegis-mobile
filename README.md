@@ -1,28 +1,13 @@
-# AEGIS Mobile
+# Aegis AI Wallet
 
-The ai native mobile wallet for the Qorechain ecosystem.
+Aegis is a self-custody mobile wallet for QoreChain. Its AI assistant lets you ask questions about your wallet and prepare transfers in plain English. For example, ask it to send 1 QOR to a wallet address. Aegis shows you the recipient, amount, and fee to review before you approve and sign on your phone.
 
-## Requirements
+## What you can do
 
-- Node.js 22
-- npm
-- Android Studio or Xcode for native development
+- Send and receive QOR and other native QoreChain tokens, check balances, and view transaction history.
+- Get a swap quote and exchange native tokens directly through QoreChain on the Diana testnet.
+- Connect to decentralized apps through the built-in browser and review their signing requests.
 
-## Setup
+Your signing keys stay on your device. For native transactions, Aegis pairs a classical secp256k1 signature with an ML-DSA-87 post-quantum signature.
 
-```bash
-npm ci
-cp .env.example .env
-npm run check
-npm start
-```
-
-Use `npm run android` or `npm run ios` to generate and run a native development build.
-
-`EXPO_PUBLIC_API_BASE_URL` points the application to the AEGIS API. Variables prefixed with `EXPO_PUBLIC_` are embedded in the client and must never contain secrets.
-
-Never commit wallet mnemonics, private keys, signing material, production credentials, or local environment files. See [SECURITY.md](SECURITY.md).
-
-## License
-
-Licensed under the [MIT License](LICENSE).
+[Get Aegis on Google Play](https://play.google.com/store/apps/details?id=com.aegis.aegis_ai)
